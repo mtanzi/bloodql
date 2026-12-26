@@ -229,6 +229,11 @@ void wire_be_patient(Wire *w) { timeouts(w->fd, 0); }
 void wire_patience(Wire *w, int seconds) { timeouts(w->fd, seconds); }
 void wire_stop(Wire *w) { if (w->fd >= 0) shutdown(w->fd, SHUT_RDWR); }
 
+void wire_forget(Wire *w) {
+    for (volatile char *p = w->data; p && p < w->data + ROOM; p++) *p = 0;
+    w->from = w->to = 0;
+}
+
 void wire_close(Wire *w) {
     if (w->ssl) {
         SSL_set_quiet_shutdown(w->ssl, 1);

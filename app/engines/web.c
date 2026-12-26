@@ -77,11 +77,23 @@ bool web_line(Wire *w, char *out, size_t room) {
 }
 
 bool web_reach(Wire *w, Session *s, const char *host, const char *port, bool tls, Result *r) {
-    char target[600];
-    snprintf(target, sizeof target, "host='%s' port='%s' sslmode='verify-full' sslrootcert='system'", host, port);
+    return web_reach_trusting(w, s, host, port, tls, "system", r);
+}
+
+bool web_reach_trusting(Wire *w, Session *s, const char *host, const char *port, bool tls, const char *ca, Result *r) {
+    char start[600];
+    snprintf(start, sizeof start, "host='%s' port='%s' sslmode='verify-full' sslrootcert='", host, port);
+    Buf target = { 0 };
+    web_say(&target, start);
+    // A path of a person's own may hold a quote.
+    for (; *ca; ca++) {
+        if (*ca == '\'' || *ca == '\\') web_push(&target, "\\", 1);
+        web_push(&target, ca, 1);
+    }
+    web_say(&target, "'");
     pthread_mutex_lock(&s->lock);
     free(s->target);
-    s->target = copy_text(target);
+    s->target = target.data;
     pthread_mutex_unlock(&s->lock);
     if (!wire_open(w, s, port, r)) return false;
     if (tls && !wire_encrypt(w, s, r)) { wire_close(w); return false; }

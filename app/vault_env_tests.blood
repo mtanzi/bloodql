@@ -1,0 +1,60 @@
+/// The client for Vault with what it takes from the system. Runs through `tools/vault_client.py`, which sets the
+/// variables of Vault, serves a few stand-ins over HTTPS and makes tokens in the lab's Vault.
+namespace bloodql.vault_env_tests
+
+struct Got { why: str = "", message: str = "", user: str = "", password: str = "" }
+
+/// Everything empty that a connection may leave empty.
+priv fn ask(path: str, address: str, token_file: str) -> Got needs { bloodql.db.Engines, std.sys.Clock } {
+    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    assert bloodql.db.vault_fetch(s, 1, path, .Kv, address, "", token_file)
+    let r = bloodql.db.wait_for(s, 1, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    Got { why: r.failure.code.clone(), message: r.failure.message.clone(), user: bloodql.db.cell(r.handle, 0, 0) ?? "", password: bloodql.db.cell(r.handle, 0, 1) ?? "" }
+}
+
+priv fn told(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var_non_empty(name) ?? ""
+    assert value != ""
+    value
+}
+
+priv fn refused(got: Got, why: str) needs { std.sys.Stdio } {
+    if got.why != why { std.sys.Stdio.eprintln("Expected $why, got ${got.why} ${got.message}") }
+    assert got.why == why && got.message != ""
+    assert got.user == "" && got.password == ""
+}
+
+@tag("lab")
+test "VAULT-10 the variables of Vault are followed and certificates are checked" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        let token = told("BLOODQL_VAULT_TOKEN_FILE")
+        // The address and the CA file come from `VAULT_ADDR` and `VAULT_CACERT`. The stand-in only answers with this
+        // token and the namespace of `VAULT_NAMESPACE`.
+        let got = ask("secret/data/shop", "", token)
+        assert got.why == "" && got.user == "stand-in" && got.password == "stand-in-password"
+        refused(ask("secret/data/shop", told("BLOODQL_VAULT_UNKNOWN"), token), "vault-certificate")
+        refused(ask("secret/data/shop", told("BLOODQL_VAULT_WRONG_NAME"), token), "vault-certificate")
+    }
+}
+
+@tag("lab")
+test "VAULT-11 an expired token and a policy are told apart" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        // An address of a connection comes before `VAULT_ADDR`.
+        let lab = "http://127.0.0.1:56420"
+        refused(ask("secret/data/shop", lab, told("BLOODQL_VAULT_EXPIRED")), "vault-token")
+        refused(ask("secret/data/shop", lab, told("BLOODQL_VAULT_LIMITED")), "vault-denied")
+    }
+}
+
+@tag("lab")
+test "VAULT-12 a Vault that says a little now and then is given up on" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        let began = std.sys.Clock.now()
+        refused(ask("secret/data/shop", told("BLOODQL_VAULT_DRIPPING"), told("BLOODQL_VAULT_TOKEN_FILE")), "vault-unreachable")
+        let took = std.sys.Clock.now() - began
+        assert took > 15_000_000_000 && took < 30_000_000_000
+    }
+}

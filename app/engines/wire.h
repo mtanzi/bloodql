@@ -31,6 +31,8 @@ void wire_patience(Wire *w, int seconds);
 // Ends whatever another thread waits for on this connection.
 void wire_stop(Wire *w);
 void wire_close(Wire *w);
+// Clears what has arrived from memory, for answers with a password in them.
+void wire_forget(Wire *w);
 // Whether the server has hung up while nothing was asked of it.
 bool wire_gone(Wire *w);
 

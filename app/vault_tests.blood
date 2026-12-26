@@ -1,0 +1,199 @@
+/// The client for HashiCorp Vault. What needs the lab is tagged for it, so `bin/test` runs the rest without.
+/// Nothing here prints a password, not even when it fails.
+namespace bloodql.vault_tests
+
+priv const VAULT: str = "http://127.0.0.1:56420"
+// The token of the lab's Vault, which `tools/lab.py` sets. It is good for nothing else.
+priv const TOKEN: str = "bloodql-lab-only-token"
+
+struct Got { why: str = "", message: str = "", user: str = "", password: str = "" }
+
+priv fn ask(path: str, secret: bloodql.connection.VaultSecret, address: str, token_file: str) -> Got needs { bloodql.db.Engines, std.sys.Clock } {
+    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    assert bloodql.db.vault_fetch(s, 1, path, secret, address, "", token_file)
+    let r = bloodql.db.wait_for(s, 1, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    Got { why: r.failure.code.clone(), message: r.failure.message.clone(), user: bloodql.db.cell(r.handle, 0, 0) ?? "", password: bloodql.db.cell(r.handle, 0, 1) ?? "" }
+}
+
+/// Who the lab's PostgreSQL 17 says somebody is, or nothing when it does not let them in.
+priv fn signed_in(user: str, password: str) -> str needs { bloodql.db.Engines } {
+    let s = bloodql.db.Engines.open(0, "postgres://$user@127.0.0.1:56417/shop?sslmode=disable", password, "", "", "")
+    defer bloodql.db.Engines.close(s)
+    assert bloodql.db.run(s, 1, .Read, 1, [bloodql.db.Statement.of("select current_user from orders limit 1")])
+    let r = bloodql.db.wait()
+    defer bloodql.db.Engines.free(r.handle)
+    bloodql.db.cell(r.handle, 0, 0) ?? ""
+}
+
+/// A failure has its name and says something, and never comes with a login.
+priv fn refused(got: Got, why: str) needs { std.sys.Stdio } {
+    if got.why != why { std.sys.Stdio.eprintln("Expected $why, got ${got.why} ${got.message}") }
+    assert got.why == why && got.message != ""
+    assert got.user == "" && got.password == ""
+    assert !std.text.contains(got.message, TOKEN)
+}
+
+@tag("lab")
+test "VAULT-05 each kind of secret gives its user and password" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-vault")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = "$dir/token"
+        // The blanks and the line end that an editor leaves are not part of it.
+        std.sys.Fs.write("$token", std.bytes.of_str("  $TOKEN\n"))?
+
+        let one = ask("database/creds/shop-reader", .DynamicRole, VAULT, token)
+        let two = ask("database/creds/shop-reader", .DynamicRole, VAULT, token)
+        assert one.why == "" && two.why == ""
+        let different = one.user != two.user && one.password != two.password
+        assert different
+        let both = signed_in(one.user, one.password) == one.user && signed_in(two.user, two.password) == two.user
+        assert both
+        // Signing in only proves something when a wrong password is refused.
+        assert signed_in(one.user, "not-the-password") == ""
+
+        let fixed = ask("database/static-creds/shop-static", .StaticRole, VAULT, token)
+        assert fixed.why == "" && fixed.user == "vault_static"
+        let static_in = signed_in(fixed.user, fixed.password) == "vault_static"
+        assert static_in
+
+        // A slash at either end of what was typed changes nothing.
+        let kept = ask("/secret/data/shop/", .Kv, "$VAULT/", token)
+        assert kept.why == "" && kept.user == "vault_kv"
+        let as_written = kept.password == "lab-only-kv"
+        assert as_written
+    }
+}
+
+@tag("lab")
+test "VAULT-06 a wrong path or token is refused by name" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-vault")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = "$dir/token"
+        std.sys.Fs.write("$token", std.bytes.of_str(TOKEN))?
+        let wrong = "$dir/wrong"
+        std.sys.Fs.write("$wrong", std.bytes.of_str("not-the-token"))?
+
+        refused(ask("database/creds/no-such-role", .DynamicRole, VAULT, token), "vault-path")
+        refused(ask("database/static-creds/no-such-role", .StaticRole, VAULT, token), "vault-path")
+        refused(ask("secret/data/nothing", .Kv, VAULT, token), "vault-path")
+        refused(ask("nowhere/creds/shop-reader", .DynamicRole, VAULT, token), "vault-path")
+        // A KV secret written without `data` in its path.
+        refused(ask("secret/shop", .Kv, VAULT, token), "vault-path")
+        // A question mark stays part of the name and does not ask Vault for anything more.
+        refused(ask("secret/data/shop?version=1", .Kv, VAULT, token), "vault-path")
+        refused(ask("database/creds/shop-reader", .DynamicRole, VAULT, wrong), "vault-token")
+        // The type says where the user and the password are.
+        refused(ask("database/creds/shop-reader", .Kv, VAULT, token), "vault-answer")
+        refused(ask("secret/data/shop", .DynamicRole, VAULT, token), "vault-no-login")
+        refused(ask("sys/health", .DynamicRole, VAULT, token), "vault-answer")
+    }
+}
+
+priv fn read_as(status: u32, secret: bloodql.connection.VaultSecret, body: str) -> str needs { bloodql.db.Engines } {
+    let (why, user, password) = bloodql.db.vault_read(status, secret, body)
+    // A failure gives nothing to sign in with.
+    assert why == "" || (user == "" && password == "")
+    if why == "" { "$user $password" } else { why }
+}
+
+test "VAULT-07 an answer that is not understood never gives a login" {
+    provide { bloodql.db.Engines } {
+        let database = "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"data\":{\"username\":\"v-shop\",\"password\":\"p\\\"w\\u00e4\",\"ttl\":5}}"
+        assert read_as(200, .DynamicRole, database) == "v-shop p\"wä"
+        assert read_as(200, .StaticRole, database) == "v-shop p\"wä"
+        assert read_as(200, .Kv, "{\"data\":{\"data\":{\"password\":\"pw\",\"username\":\"kv\"},\"metadata\":{\"version\":1}}}") == "kv pw"
+        // Only the two values where Vault puts them count.
+        assert read_as(200, .DynamicRole, "{\"username\":\"a\",\"password\":\"b\",\"data\":{\"x\":{\"username\":\"a\",\"password\":\"b\"}}}") == "vault-no-login"
+
+        for body in ["", "  ", "not json", "<html></html>", "{", "[]", "\"data\"", "null", "{}", "{\"data\":null}", "{\"data\":[]}", "{\"data\":\"x\"}", "{\"errors\":[]}",
+                     "{\"data\":{\"username\":\"a\",\"password\":\"b\"}", "{\"data\":{\"username\":\"a\",\"password\":\"b\"}} more", "{\"data\":{\"username\":\"a\",\"password\":\"b",
+                     "{\"data\":${std.text.repeat("[", 500)}${std.text.repeat("]", 500)}}"] {
+            assert read_as(200, .DynamicRole, body) == "vault-answer"
+        }
+        for data in ["{}", "{\"username\":\"a\"}", "{\"password\":\"b\"}", "{\"username\":\"a\",\"password\":\"\"}", "{\"username\":\"\",\"password\":\"b\"}",
+                     "{\"username\":\"a\",\"password\":null}", "{\"username\":\"a\",\"password\":7}", "{\"username\":[\"a\"],\"password\":\"b\"}",
+                     "{\"username\":\"a\",\"password\":\"b\\u0000c\"}", "{\"username\":\"a\",\"password\":\"${std.text.repeat("x", 4097)}\"}", "{\"user\":\"a\",\"pass\":\"b\"}"] {
+            assert read_as(200, .DynamicRole, "{\"data\":$data}") == "vault-no-login"
+            assert read_as(200, .Kv, "{\"data\":{\"data\":$data}}") == "vault-no-login"
+        }
+        // A version that was deleted has no values, and a KV version 1 answer has none a level down.
+        assert read_as(200, .Kv, "{\"data\":{\"data\":null,\"metadata\":{}}}") == "vault-no-login"
+        assert read_as(200, .Kv, "{\"data\":{\"username\":\"a\",\"password\":\"b\"}}") == "vault-answer"
+
+        // Longer than any login, though it is JSON with one in it.
+        let long = "{\"data\":{\"username\":\"a\",\"password\":\"b\",\"more\":\"${std.text.repeat("x", 70_000)}\"}}"
+        assert read_as(200, .DynamicRole, long) == "vault-answer"
+
+        let denied = "{\"errors\":[\"1 error occurred:\\n\\t* permission denied\\n\\n\"]}"
+        assert read_as(403, .DynamicRole, denied) == "vault-denied"
+        assert read_as(403, .DynamicRole, "{\"errors\":[\"2 errors occurred:\\n\\t* permission denied\\n\\t* invalid token\\n\\n\"]}") == "vault-token"
+        assert read_as(403, .DynamicRole, "{\"errors\":[\"bad token\"]}") == "vault-token"
+        assert read_as(401, .DynamicRole, "") == "vault-token"
+        assert read_as(404, .Kv, "{\"errors\":[]}") == "vault-path"
+        assert read_as(400, .DynamicRole, "{\"errors\":[\"unknown role: shop\"]}") == "vault-path"
+        for status in [0u32, 204, 307, 400, 429, 500, 503] {
+            assert read_as(status, .DynamicRole, "{\"data\":{\"username\":\"a\",\"password\":\"b\"}}") == "vault-answer"
+        }
+    }
+}
+
+priv fn at(address: str, space: str, file: str, agent: str, env_address: str, env_space: str, cacert: str, home: str) -> str needs { bloodql.db.Engines } {
+    std.text.join(bloodql.db.vault_where(address, space, file, agent, env_address, env_space, cacert, home), " | ")
+}
+
+test "VAULT-08 the address, namespace, CA file and token file follow Vault" {
+    provide { bloodql.db.Engines } {
+        assert at("", "", "", "http://agent", "https://addr", "env", "/ca.pem", "/home/ana") == "http://agent | env | /ca.pem | /home/ana/.vault-token"
+        assert at("", "", "", "", "https://addr", "", "", "/home/ana") == "https://addr |  |  | /home/ana/.vault-token"
+        // What the connection says comes first.
+        assert at("https://mine", "team", "/run/token", "http://agent", "https://addr", "env", "", "/home/ana") == "https://mine | team |  | /run/token"
+        assert at("", "", "~/tokens/shop", "", "", "", "", "/home/ana") == " |  |  | /home/ana/tokens/shop"
+        assert at("", "", "", "", "", "", "", "") == " |  |  | "
+    }
+}
+
+priv fn file(dir: str, name: str, text: str) -> str needs { std.sys.Fs } {
+    let path = "$dir/$name"
+    std.sys.Fs.write("$path", std.bytes.of_str(text)) catch { _ => assert false }
+    path
+}
+
+test "VAULT-09 a missing token or a Vault that is not there is named" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-vault")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = file(dir, "token", TOKEN)
+        let role = "database/creds/shop-reader"
+        // Port 1 has nothing listening on it.
+        let nowhere = "http://127.0.0.1:1"
+
+        refused(ask(role, .DynamicRole, nowhere, "$dir/not-there"), "vault-token-file")
+        refused(ask(role, .DynamicRole, nowhere, file(dir, "empty", "")), "vault-token-file")
+        refused(ask(role, .DynamicRole, nowhere, file(dir, "blank", " \n\t\n")), "vault-token-file")
+        refused(ask(role, .DynamicRole, nowhere, file(dir, "two", "one\ntwo\n")), "vault-token-file")
+        refused(ask(role, .DynamicRole, nowhere, file(dir, "long", std.text.repeat("x", 9000))), "vault-token-file")
+        refused(ask(role, .DynamicRole, nowhere, dir), "vault-token-file")
+
+        refused(ask(role, .DynamicRole, "vault.example.com:8200", token), "vault-address")
+        refused(ask(role, .DynamicRole, "https://vault.example.com:8200/?a=1", token), "vault-address")
+        // Without encryption only on this computer.
+        refused(ask(role, .DynamicRole, "http://vault.example.com:8200", token), "vault-address")
+        // Somebody who has one of these set has given an address.
+        if std.sys.Env.var_non_empty("VAULT_ADDR") is .None && std.sys.Env.var_non_empty("VAULT_AGENT_ADDR") is .None {
+            refused(ask(role, .DynamicRole, "", token), "vault-address")
+        }
+        for path in ["", "/", "database/../sys/seal", "database//creds"] { refused(ask(path, .DynamicRole, nowhere, token), "vault-path") }
+
+        refused(ask(role, .DynamicRole, nowhere, token), "vault-unreachable")
+        // A port that takes the call and never says anything, which must not hang.
+        let port = bloodql.db.Engines.gate_open(0)
+        assert port != 0
+        let began = std.sys.Clock.now()
+        refused(ask(role, .DynamicRole, "http://127.0.0.1:$port", token), "vault-unreachable")
+        assert std.sys.Clock.now() - began < 30_000_000_000
+    }
+}

@@ -64,6 +64,8 @@ typedef struct Result {
     // Personal data is taken out, with these names of a person's own, and which columns are hidden as a whole.
     const char *hides;
     uint8_t *veiled;
+    // A password is among the values, so they are cleared from memory with the answer.
+    bool secret;
 } Result;
 
 typedef struct {
@@ -178,7 +180,7 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
+extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, vault_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);

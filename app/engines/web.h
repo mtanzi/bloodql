@@ -38,6 +38,8 @@ bool web_address(const char *url, Address *a);
 
 // Connects to a host. Its certificate has to be good.
 bool web_reach(Wire *w, Session *s, const char *host, const char *port, bool tls, Result *r);
+// The same, but trusting what a CA file signed in place of what the system trusts. `system` means the system.
+bool web_reach_trusting(Wire *w, Session *s, const char *host, const char *port, bool tls, const char *ca, Result *r);
 // Reads one line without its end. False when the server hung up or the line is absurdly long.
 bool web_line(Wire *w, char *out, size_t room);
 

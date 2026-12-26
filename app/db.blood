@@ -12,6 +12,9 @@ extern service Engines {
     fn begin_with(session: u64, reads: u32, statements: u32, block: [u8]) = "bql_begin_with"
     fn limits(session: u64, most: u64, rest: u32) = "bql_limits"
     fn password_from(session: u64, command: [u8]) = "bql_password_from"
+    /// The two parts of `engines/vault.c` that need no server. What an answer of Vault means, and where it would be asked.
+    fn vault_read(status: u32, secret: u32, body: [u8], mut out: [u8]) -> i64 = "bql_vault_read"
+    fn vault_settle(address: [u8], space: [u8], token_file: [u8], agent: [u8], env_address: [u8], env_space: [u8], cacert: [u8], home: [u8], mut out: [u8]) -> i64 = "bql_vault_settle"
     /// More about the way there, said before the first request. 0 is a proxy, 1 a program that makes a tunnel, 2 the name on
     /// the certificate, 3 the password of the proxy, 4 the one of the client key, 5 the SSH servers on the way to the last one
     /// and 6 the socket of the SSH agent.
@@ -133,11 +136,36 @@ extern service Engines {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Postgres, Sqlite, Keyring, MySql, ClickHouse, Timer, Webhook, Mail, Door, Mind, Renew }
+pub enum Kind { Postgres, Sqlite, Keyring, MySql, ClickHouse, Timer, Webhook, Mail, Door, Mind, Renew, Vault }
 
 pub fn Kind.name(k: Kind) -> str { match k { .Postgres => "PostgreSQL", .Sqlite => "SQLite", .MySql => "MySQL", .ClickHouse => "ClickHouse", _ => "" } }
 
-pub fn Kind.number(k: Kind) -> u32 { match k { .Postgres => 0, .Sqlite => 1, .Keyring => 2, .MySql => 3, .ClickHouse => 4, .Timer => 5, .Webhook => 6, .Mail => 7, .Door => 8, .Mind => 9, .Renew => 10 } }
+pub fn Kind.number(k: Kind) -> u32 { match k { .Postgres => 0, .Sqlite => 1, .Keyring => 2, .MySql => 3, .ClickHouse => 4, .Timer => 5, .Webhook => 6, .Mail => 7, .Door => 8, .Mind => 9, .Renew => 10, .Vault => 11 } }
+
+priv fn secret_number(secret: bloodql.connection.VaultSecret) -> u32 { match secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }
+
+/// Asks Vault for a login, on a session of the kind `Vault`. The path is that of its API, such as `database/creds/shop`
+/// or `secret/data/shop`. An empty address, namespace (`space`) or token file is filled in the way Vault's own tools do it.
+/// The answer is one row with the user and the password. A failure has its name in `failure.code`, such as `vault-token`.
+pub fn vault_fetch(session: u64, ticket: u64, path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str) -> bool needs { Engines } {
+    run(session, ticket, .Read, 1, [Statement { sql: path.clone(), values: [.Some(address.clone()), .Some(space.clone()), .Some(token_file.clone()), .Some("${secret_number(secret)}")] }])
+}
+
+/// What an answer of Vault with this status means, as the name of the failure, the user and the password.
+pub fn vault_read(status: u32, secret: bloodql.connection.VaultSecret, body: str) -> (str, str, str) needs { Engines } {
+    let all = text { mut out => Engines.vault_read(status, secret_number(secret), body, mut out) }
+    let parts = std.text.split(all, "\u{1e}")
+    (parts[0].clone(), parts[1].clone(), parts[2].clone())
+}
+
+/// Where Vault would be asked with these settings of a connection and these variables of the system, as the address,
+/// the namespace, the CA file and the token file.
+pub fn vault_where(address: str, space: str, token_file: str, agent: str, env_address: str, env_space: str, cacert: str, home: str) -> Vec<str> needs { Engines } {
+    let all = text { mut out => Engines.vault_settle(address, space, token_file, agent, env_address, env_space, cacert, home, mut out) }
+    let parts: Vec<str> = []
+    for part in std.text.split(all, "\u{1e}") { parts.push(part.clone()) }
+    parts
+}
 
 /// How a batch of statements runs. `Read` is refused every write by the database itself.
 /// `Whole` changes everything or nothing. `Rebuild` is the same for SQLite, where a `create table` with two
