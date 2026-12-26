@@ -388,7 +388,8 @@ fn tested(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, st
         // A file has no network of its own, so whatever is not the way there is the file.
         let stage = { let x = stage_of(done.failure.code, done.failure.message); if g.c.kind == .Sqlite && x != .Way && x != .Start { Stage.SignIn } else { x } }
         let words = if g.c.kind == .Sqlite && stage == .SignIn { "" } else { with_missing(stage, done.failure.hint, to_try(g.c, stage, done.failure.code, done.failure.message)) }
-        g.said = plain_failure(done.failure.message)
+        // The advice stands on its own line, so the message does not say it too.
+        g.said = plain_failure(if done.failure.code == LOGIN_REFUSED { std.text.trim(std.text.replace(done.failure.message, CHECK_ROLE, "")).clone() } else { done.failure.message.clone() })
         g.advice = words
         g.steps = steps_of(g.c, .Some(stage))
     }

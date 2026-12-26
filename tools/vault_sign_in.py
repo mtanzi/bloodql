@@ -18,6 +18,11 @@ import vault_lease
 import vault_secrets
 
 TESTS = "app/vault_sign_in_tests.blood"
+CLOSED = "vault_refused_test"
+
+
+def closed_database(must=True):
+    lab.psql(lab.VAULT_DATABASE, "-qc", f"drop database if exists {CLOSED} with (force)", check=must)
 
 
 def started():
@@ -26,6 +31,13 @@ def started():
     # The lab's reader, written down as a secret. MySQL and ClickHouse have this user too.
     lab.vault_write("secret/data/reader", {"data": {"username": "reader", "password": "lab-reader"}})
     lab.vault_write("secret/data/nologin", {"data": {"user": "reader"}})
+    # Logins that the databases refuse.
+    for name, user in (("wrong-password", "vault_kv"), ("no-such-user", "nobody_here"), ("reader-wrong", "reader")):
+        lab.vault_write(f"secret/data/{name}", {"data": {"username": user, "password": "lab-not-its-password"}})
+    # A database that only its owner may connect to.
+    closed_database(False)
+    lab.psql(lab.VAULT_DATABASE, "-qc", f"create database {CLOSED}")
+    lab.psql(lab.VAULT_DATABASE, "-qc", f"revoke connect on database {CLOSED} from public")
     lab.make_certificates()
 
 
@@ -79,6 +91,7 @@ def main():
             cut = tested(environment, "--tag cut")
         finally:
             subprocess.run([sys.executable, lab.__file__, "fix", lab.VAULT], check=True, capture_output=True)
+            closed_database()
 
         given = open(secrets).read().split() if os.path.exists(secrets) else []
         hidden = [lab.VAULT_TOKEN.encode(), b"typed-password"] + [password.encode() for password in given]

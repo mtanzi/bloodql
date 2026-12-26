@@ -4,6 +4,8 @@
 // Opens the connection of a session. The password comes from the command of the person when there is one, and what they
 // want in every session runs before anything else does.
 bool session_open(Session *s, Result *r);
+// Says so when what failed was the database refusing a login that Vault gave.
+void session_refused(const Session *s, Result *r);
 
 // What belongs to this connection under `mark`, such as `#proxy`. It is what was typed, what was saved since this program
 // started, or what the keyring has. Empty when there is nothing. The caller ends it with `secret_wipe`.

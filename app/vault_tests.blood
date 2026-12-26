@@ -322,3 +322,50 @@ test "VAULT-09 a missing token or a Vault that is not there is named" {
         assert std.sys.Clock.now() - began < 30_000_000_000
     }
 }
+
+// Fake tokens in the shapes Vault gives. None of them is good anywhere.
+priv const FAKE: str = "FakeFakeFakeFakeFake0000"
+// A name that never leads anywhere, so a token that is let through is told by the server not being there.
+priv const FAR: str = "https://vault.invalid:8200"
+
+test "VAULT-46 a Vault on another computer is sent only a token as Vault makes them" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-vault")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let role = "database/creds/shop-reader"
+        let not_tokens: [str; 14] = [
+            "swordfish", TOKEN, "root", "sk-live-9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nZmFrZS1rZXktZm9yLWEtdGVzdA\n-----END OPENSSH PRIVATE KEY-----\n",
+            "hvs.", "s.tooShort123", "x.$FAKE", "hvx.$FAKE", "hvs$FAKE", "hvs.$FAKE!", "hvs.$FAKE.", "hvs.$FAKE.space.more", "s.$FAKE=="]
+        for text in not_tokens {
+            let got = ask(role, .DynamicRole, FAR, file(dir, "token", text))
+            refused(got, "vault-token-file")
+            // Said by its file, never by what is in it. `root` and the start of a token are words of the message.
+            assert std.text.contains(got.message, "does not hold a Vault token") && std.text.contains(got.message, "vault login")
+            let held = std.text.trim(text)
+            if held.len() > 4 { assert !std.text.contains(got.message, held) && !std.text.contains(got.hint, held) }
+        }
+        let long = std.text.repeat("Fake-_00", 30)
+        for text in ["hvs.$FAKE", "hvb.$long", "hvr.$FAKE", "s.$FAKE", "b.$long", "r.$FAKE", "s.$FAKE.nsid1", "hvs.$long.nsid1", "  hvs.$FAKE\n"] {
+            let got = ask(role, .DynamicRole, FAR, file(dir, "token", text))
+            refused(got, "vault-unreachable")
+            assert !std.text.contains(got.message, FAKE) && !std.text.contains(got.message, long)
+        }
+        // A name that only begins as this computer's numbers do is another computer.
+        refused(ask(role, .DynamicRole, "https://127.vault.invalid:8200", file(dir, "token", TOKEN)), "vault-token-file")
+    }
+}
+
+test "VAULT-47 a Vault on this computer takes a token with an id somebody chose" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-vault")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let role = "database/creds/shop-reader"
+        // Port 1 has nothing listening on it, so the token was let through when Vault is what is missing.
+        for address in ["http://127.0.0.1:1", "http://localhost:1", "https://127.0.0.1:1"] {
+            for text in [TOKEN, "root", "hvs.$FAKE"] { refused(ask(role, .DynamicRole, address, file(dir, "token", text)), "vault-unreachable") }
+            // What could not be a token anywhere is still refused.
+            for text in ["one\ntwo\n", "two words", ""] { refused(ask(role, .DynamicRole, address, file(dir, "token", text)), "vault-token-file") }
+        }
+    }
+}

@@ -123,7 +123,7 @@ fn trip_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
             t.has = bloodql.catalog.contents(done.handle, done.rows)
             t.place = usual_schema(t.to, t.has.schemas, t.schema)
             trip_ticks(mut t)
-        } else { t.locked = asks_password(done.failure.message); t.lost = if t.locked { "${t.to.name} needs its password.\nOpen it once and type it there." } else { "${t.to.name} did not answer.\n${done.failure.message}" } }
+        } else { t.locked = !std.text.starts_with(done.failure.code, "vault-") && asks_password(done.failure.message); t.lost = if t.locked { "${t.to.name} needs its password.\nOpen it once and type it there." } else { "${t.to.name} did not answer.\n${done.failure.message}" } }
         s.trip = .Some(move t)
         return true
     }

@@ -504,6 +504,31 @@ char *session_user(const Session *s, const char *otherwise) {
     return s->user ? copy_text(s->user) : wire_setting(s->target, "user", otherwise);
 }
 
+// A login that Vault gave was not typed by anybody, so a refusal of it points at how Vault is set up. What the server
+// said follows, without where the library went. It names the user at most.
+void session_refused(const Session *s, Result *r) {
+    if (!s->vault || !r->error) return;
+    const char *said = r->error, *fatal;
+    while ((fatal = strstr(said, "FATAL:"))) said = fatal + 6;
+    bool refused = s->engine != &pg_engine && r->code && !strcmp(r->code, "28P01");
+    const char *words[] = { "password authentication failed", "Authentication failed", "Access denied for user", "is not permitted to log in", "permission denied for database" };
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++) refused = refused || strstr(said, words[i]);
+    // A database that does not exist is something else.
+    const char *gone = said + strspn(said, " ");
+    refused = refused || (!strncmp(gone, "role \"", 6) && strstr(gone, "does not exist"));
+    if (!refused) return;
+    said += strspn(said, " ");
+    int n = (int)strcspn(said, "\r\n");
+    if (n > 600) n = 600;
+    while (n && strchr(" .", said[n - 1])) n--;
+    char why[1200];
+    snprintf(why, sizeof why, "The database refused the login Vault gave. %c%.*s. Check that the database connection of the Vault role points at this server, and that its creation statements grant login and connect on this database.",
+             n ? toupper((unsigned char)*said) : ' ', n ? n - 1 : 0, n ? said + 1 : "");
+    result_fail(r, r->status, why);
+    free(r->code);
+    r->code = copy_text("vault-login-refused");
+}
+
 // Every connection to the database asks again. A login that is held for a lease comes back at once, and after the
 // longest time of its role there is a new user.
 static bool vault_sign_in(Session *s, Result *r) {
@@ -539,6 +564,7 @@ bool session_open(Session *s, Result *r) {
         }
         if (s->engine->open(s, r)) break;
         explain_far_side(s, r);
+        session_refused(s, r);
         // A password for a short time may have run out since the last session got it.
         if (again || !kept || !r->code || (strcmp(r->code, "28P01") && strcmp(r->code, "password"))) return false;
         no_failure(r);

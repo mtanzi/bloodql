@@ -8,6 +8,7 @@
 #include "read.h"
 #include "web.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -123,6 +124,30 @@ static const char *read_token(const char *file, char *out, size_t room) {
     // Anything else could add a header of its own.
     for (size_t i = 0; i < n; i++) if ((unsigned char)out[i] <= ' ' || out[i] == 0x7f) return "The file %s does not hold a Vault token. Sign in with vault login again.";
     return NULL;
+}
+
+// A Vault on this computer also takes a token with an id somebody chose, as a dev server can have.
+static bool token_here(const char *host) {
+    struct in_addr four;
+    return !strcmp(host, "localhost") || !strcmp(host, "::1") || (inet_pton(AF_INET, host, &four) == 1 && ntohl(four.s_addr) >> 24 == 127);
+}
+
+// Whether the text is a token as Vault makes one. Anything else in the file, such as an API key, stays on this computer.
+// The newer ones begin hvs., hvb. or hvr. and the older ones s., b. or r. At least 24 letters follow, and a token of a
+// namespace ends in a dot and the id of that namespace.
+static bool token_shaped(const char *token) {
+    const char *p = token;
+    if (!strncmp(p, "hv", 2)) p += 2;
+    if (!*p || !strchr("sbr", *p) || p[1] != '.') return false;
+    p += 2;
+    const char *plain = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    size_t n = 0;
+    while (p[n] && (strchr(plain, p[n]) || p[n] == '-' || p[n] == '_')) n++;
+    if (n < 24) return false;
+    p += n;
+    if (!*p) return true;
+    size_t space = *p == '.' ? strspn(p + 1, plain) : 0;
+    return space && !p[1 + space];
 }
 
 // The address of one secret. False when the path cannot be one.
@@ -478,6 +503,9 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
         fail(r, "vault-token-file", "The Vault token file is written as a token. Write the path of the file that holds it.");
     else if ((wrong = read_token(where->token_file, token, MOST_TOKEN))) {
         snprintf(text, sizeof text, wrong, where->token_file);
+        fail(r, "vault-token-file", text);
+    } else if (!token_here(j->at.host) && !token_shaped(token)) {
+        snprintf(text, sizeof text, "The file %s does not hold a Vault token. Sign in with vault login again. A Vault on another computer is only sent a token as Vault makes them, such as one that begins with hvs.", where->token_file);
         fail(r, "vault-token-file", text);
     } else {
         web_say(&headers, "X-Vault-Request: true\r\nX-Vault-Token: ");

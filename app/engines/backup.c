@@ -1,6 +1,7 @@
 // Runs pg_dump, pg_restore and mysqldump with the connection a session already has. Nothing secret stands in a
 // command line, where every program on the computer could read it.
 #include "backup.h"
+#include "begin.h"
 #include "cross.h"
 #include "far.h"
 #include "pack.h"
@@ -430,7 +431,9 @@ static bool go_to(Session *s, const char *target, Result *r) {
     char *new = copy_text(target);
     free(s->target);
     s->target = new;
-    return s->engine->open(s, r);
+    bool there = s->engine->open(s, r);
+    if (!there) session_refused(s, r);
+    return there;
 }
 
 static bool make_file(const char *path, Result *r) {

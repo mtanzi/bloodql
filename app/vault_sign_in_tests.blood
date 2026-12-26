@@ -513,3 +513,59 @@ test "VAULT-45 the CA certificate of a connection makes a Vault trusted, and onl
         assert bloodql.db.vault_complaint() == ""
     }
 }
+
+/// What the database said, between what BloodQL says before and after it.
+priv fn sign_refused(c: bloodql.connection.Connection, reason: str, folder: str) needs { bloodql.db.Engines, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let typed = "lab-not-its-password"
+    let session = c.open("")
+    defer bloodql.db.Engines.close(session)
+    let (value, code, why) = sign_answer(session, 1, "select 1")
+    let got = sign_tried(c, "", folder)
+    if code != LOGIN_REFUSED || !std.text.contains(why, reason) { std.sys.Stdio.eprintln("Expected $reason, got $code $why / ${got.said} ${got.advice}") }
+    // The connect error, as the window and an agent show it.
+    assert value == "" && code == LOGIN_REFUSED
+    assert std.text.starts_with(why, "The database refused the login Vault gave. ") && std.text.contains(why, reason) && std.text.ends_with(why, CHECK_ROLE)
+    // Test connection says the advice once, on its own line.
+    assert !got.good && std.text.starts_with(got.steps, "Vault passed, ") && std.text.ends_with(got.steps, "Sign in failed")
+    assert got.advice == CHECK_ROLE && std.text.starts_with(got.said, "The database refused the login Vault gave. ") && std.text.contains(got.said, reason)
+    assert !std.text.contains(got.said, CHECK_ROLE)
+    for said in [why, got.said, got.advice] { assert !std.text.contains(said, typed) && !std.text.contains(said, "Check the user") && !std.text.contains(said, "lab-only") }
+}
+
+@tag("lab")
+test "VAULT-48 a login from Vault that the database refuses is said as that, on every engine" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = sign_told("BLOODQL_SIGN_TOKEN")
+        // A password that is not the user's, and a user that is not there.
+        sign_refused(sign_shop("secret/data/wrong-password", .Kv2, token.clone()), "Password authentication failed for user \"vault_kv\"", dir)
+        sign_refused(sign_shop("secret/data/no-such-user", .Kv2, token.clone()), "Password authentication failed for user \"nobody_here\"", dir)
+        // A user that Vault makes, which has no grant to connect to this database.
+        let closed = sign_shop(SIGN_ROLE, .DynamicRole, token.clone())
+        closed.database = "vault_refused_test"
+        sign_refused(closed, "Permission denied for database \"vault_refused_test\"", dir)
+        for (kind, port, tls, database, reason) in [(bloodql.db.Kind.MySql, "56490", bloodql.connection.Tls.Required, "shop", "Access denied for user 'reader'"),
+                                                    (.MySql, "56490", .Required, "mysql", "Access denied for user 'reader'"),
+                                                    (.ClickHouse, "56426", .Off, "shop", "Authentication failed")] {
+            // On MySQL the second has the right password and no grant on its database.
+            let c = sign_shop(if database == "mysql" { "secret/data/reader" } else { "secret/data/reader-wrong" }, .Kv2, token.clone())
+            c.kind = kind
+            c.port = port.clone()
+            c.tls = tls
+            c.database = database.clone()
+            sign_refused(c, reason, dir)
+        }
+        // A password that was typed, or printed by a command, keeps the words it had.
+        let typed = bloodql.connection.Connection { name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", user: "postgres", tls: .Off }
+        let by_hand = sign_tried(typed, "lab-not-its-password", dir)
+        typed.password_from = "echo lab-not-its-password"
+        let by_command = sign_tried(typed, "", dir)
+        for got in [by_hand, by_command] {
+            assert !got.good && got.advice == "Check the user and the password."
+            assert std.text.contains(got.said, "password authentication failed") || std.text.contains(got.said, "Password authentication failed")
+            assert !std.text.contains(got.said, "Vault")
+        }
+    }
+}
