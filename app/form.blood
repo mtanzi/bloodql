@@ -322,6 +322,8 @@ fn ready(mut f: Form) -> bool {
     }
     // A file has no login, whatever was chosen before the engine was.
     if f.c.kind == .Sqlite { f.signing = .None; f.c.from_vault = false; f.c.password_from = "" }
+    // A token pasted where its file goes is not kept, also after another way to sign in was chosen.
+    if bloodql.connection.is_vault_token(f.c.vault_token_file) { f.c.vault_token_file = "" }
     if f.signs() == .Vault && std.text.trim(f.c.vault_path) == "" {
         f.said = "Fill in the secret path, or choose Password."
         f.good = false

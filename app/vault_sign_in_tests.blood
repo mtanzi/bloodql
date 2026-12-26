@@ -112,6 +112,27 @@ test "VAULT-25 a failure of Vault has its name and no secret, and nothing asks f
     }
 }
 
+test "VAULT-32 a token written where its file goes is not saved and not repeated" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let pasted = "hvs.pasted-token-41b7"
+        let f = Form { c: bloodql.connection.Connection {} }
+        choose(mut f, .SignIn, 2)
+        fill(mut f, .VaultPath, SIGN_ROLE)
+        fill(mut f, .VaultTokenFile, pasted)
+        assert !ready(mut f) && !std.text.contains(f.said, pasted) && std.text.contains(f.said, "path of the file")
+        // The field is out of sight after another way was chosen, so it is emptied.
+        choose(mut f, .SignIn, 0)
+        assert ready(mut f) && f.c.vault_token_file == ""
+        // From a file that somebody wrote by hand it still reaches the client, which does not say it either.
+        let c = sign_shop(SIGN_ROLE, .DynamicRole, pasted)
+        c.vault_address = "http://127.0.0.1:1"
+        let session = c.open("")
+        defer bloodql.db.Engines.close(session)
+        let (value, code, why) = sign_answer(session, 1, "select 1")
+        assert value == "" && code == "vault-token-file" && why != "" && !std.text.contains(why, pasted)
+    }
+}
+
 @tag("lab")
 test "VAULT-25 a refused token and a wrong path are told apart, without the token" {
     provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
@@ -255,5 +276,48 @@ test "VAULT-27 closing, testing and removing a connection leave no database user
         assert s.connections.len() == 0 && sign_removed(again)
         bloodql.db.Engines.finish()
         assert bloodql.db.vault_complaint() == ""
+    }
+}
+
+@tag("lab")
+test "VAULT-32 no message of the window has the token or a password" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        // A stand-in in front of the lab's Vault, which answers some paths with the token and a password in the body.
+        let vault = sign_told("BLOODQL_SIGN_PROXY")
+        let token = sign_told("BLOODQL_SIGN_TOKEN")
+        let folder = "${sign_told("BLOODQL_SIGN_FOLDER")}/window"
+        bloodql.store.make_folder(folder)
+        let said: Vec<str> = []
+        for (path, secret, works) in [(SIGN_ROLE, bloodql.connection.VaultSecret.DynamicRole, true), ("database/static-creds/shop-static", .StaticRole, true),
+                                      ("secret/data/shop", .Kv, true), ("database/creds/echo-200", .DynamicRole, false), ("database/creds/echo-307", .DynamicRole, false),
+                                      ("database/creds/echo-400", .DynamicRole, false), ("database/creds/echo-403", .DynamicRole, false),
+                                      ("database/creds/echo-404", .DynamicRole, false), ("database/creds/echo-500", .DynamicRole, false), ("secret/data/refused", .Kv, false)] {
+            let c = sign_shop(path, secret, token.clone())
+            c.vault_address = vault.clone()
+            let s = State { folder: folder.clone(), saves: folder.clone() }
+            s.connections = [c.clone()]
+            enter(mut s, c.clone(), "")
+            let (value, code, why) = sign_answer(s.session, OWN_TICKET, "select 1 from orders limit 1")
+            assert "$path ${value == "1"}" == "$path $works"
+            said.push("$code $why")
+
+            open_form(mut s, .Some(0))
+            test_form(mut s)
+            let .Some(f) = s.form else { assert false; return }
+            let done = bloodql.db.wait_for(f.testing, TEST, 60_000)
+            let handle = done.handle
+            tested(mut s, done)
+            bloodql.db.Engines.free(handle)
+            let .Some(g) = s.form else { assert false; return }
+            assert g.said != "" && g.good == works
+            said.push(g.said.clone())
+            close_form(mut s)
+            said.push(s.problem.clone())
+            leave(mut s)
+        }
+        bloodql.db.Engines.finish()
+        said.push(bloodql.db.vault_complaint())
+        std.sys.Fs.write_atomic(sign_told("BLOODQL_SIGN_SAID"), std.text.join(said, "\n"))?
     }
 }

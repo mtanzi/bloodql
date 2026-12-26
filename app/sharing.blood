@@ -57,6 +57,8 @@ fn shared(c: bloodql.connection.Connection, home: str) -> (bloodql.connection.Co
     // Somebody may have written `user:password@` into the file by hand.
     out.proxy = without_password(c.proxy)
     if c.password_from != "" || c.proxy_command != "" { left.push("its commands"); out.password_from = ""; out.proxy_command = "" }
+    // Whoever opens the file would send their Vault token to the address written in it.
+    if c.has_vault() { left.push("its Vault settings"); out.leave_vault() }
     let sql = false
     if may_tell(c.begins) { sql = true; out.begins = "" }
     let rules: Vec<bloodql.rules.Rule> = []
@@ -90,8 +92,21 @@ pub fn share_file(list: [bloodql.connection.Connection], name: str, folder: str,
     let path = new_file(folder, bloodql.board.file_name(name), "toml")
     let text = std.text.replace(bloodql.connection.write_all(all), "# BloodQL connections. Passwords are in the system keyring, never here.\n", "# Connections of BloodQL, without passwords. Import this file under Connections, From another app.\n")
     std.sys.Fs.write_atomic(path, text) catch { _ => fail NotShared { why: "Nothing could be written in ${short_path(folder, home)}." } }
-    let more = if left.len() == 0 { "" } else { ". ${if list.len() > 1 && left[0] == "its commands" { "Their commands" } else if left[0] == "its commands" { "Its commands" } else { left[0].clone() }}${if left.len() > 1 { " and ${left[1]}" } else { "" }} stayed here" }
-    (move path, move more)
+    (move path, stayed(left, list.len() > 1))
+}
+
+/// What a file was written without, as the end of a sentence.
+priv fn stayed(left: [str], several: bool) -> str {
+    if left.len == 0 { return "" }
+    let out = ". "
+    for i in 0..left.len {
+        if i > 0 { out.push(if i + 1 == left.len { " and " } else { ", " }) }
+        let one = if several && std.text.starts_with(left[i], "its ") { "their ${left[i][4..left[i].len()]}" } else { left[i].clone() }
+        // The first word starts the sentence.
+        if i == 0 && std.text.starts_with(one, "its ") { out.push("Its ${one[4..one.len()]}") } else if i == 0 && std.text.starts_with(one, "their ") { out.push("Their ${one[6..one.len()]}") } else { out.push(one) }
+    }
+    out.push(" stayed here")
+    out
 }
 
 /// Saves one connection as a file, or all of them.
@@ -109,7 +124,7 @@ fn share(mut s: State, which: Option<u64>) needs { std.sys.Fs } {
     } catch { NotShared { why } => tell(mut s, why) }
 }
 
-/// What is in such a file. It may come from anybody, so it brings no command and nothing for agents.
+/// What is in such a file. It may come from anybody, so it brings no command, no setting of Vault and nothing for agents.
 pub fn from_shared(text: str) -> Vec<bloodql.others.Found> {
     let out: Vec<bloodql.others.Found> = []
     let all: Vec<bloodql.connection.Connection> = bloodql.connection.read_all(text) catch { _ => return out }
@@ -119,6 +134,7 @@ pub fn from_shared(text: str) -> Vec<bloodql.others.Found> {
         one.agents = .Off
         one.password_from = ""
         one.proxy_command = ""
+        one.leave_vault()
         if one.name == "" { one.name = bloodql.connection.suggested_name(one) }
         out.push(bloodql.others.Found { c: move one, app: .BloodQL })
     }
@@ -180,4 +196,54 @@ test "CONN-29 a file from somebody else brings no command, and its SQL is seen b
     for one in g.list { assert std.text.contains(gather_place(one, ""), "drop table orders") == (one.f.c.name == "Prize") }
     assert from_shared("[[connection]\nbroken").len() == 0
     assert may_tell("alter user x password 'y'") && may_tell("select decrypt(x, '8f3kd92mmq1xAA', 'aes')") && !may_tell("set role analyst; set search_path = shop, public") && !may_tell("convert_from(decrypt(x, {key}, 'aes-cbc/pad:pkcs'), 'utf8')")
+}
+
+/// A connection that signs in with Vault, with something in every setting of it.
+priv fn vaulted() -> bloodql.connection.Connection {
+    bloodql.connection.Connection { id: "v", name: "Shop", host: "db.internal", database: "shop", user: "left-over", from_vault: true, vault_path: "database/creds/private-role",
+                                    vault_secret: .Kv, vault_address: "https://vault.internal:8200", vault_namespace: "team-private", vault_token_file: "~/private-token" }
+}
+
+/// What must not be in anything that leaves this computer.
+priv const VAULT_WORDS: [str; 7] = ["vault_", "sign_in", "private-role", "vault.internal", "team-private", "private-token", "left-over"]
+
+test "VAULT-29 a shared connection has no settings of Vault, in a file or in a link" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_share")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = vaulted()
+        let (path, more) = share_file([c.clone()], c.name, dir, dir)?
+        assert more == ". Its Vault settings stayed here"
+        let text = std.sys.Fs.read_text(path)?
+        for one in VAULT_WORDS { assert !std.text.contains(text, one) }
+        let link = c.link()
+        for one in VAULT_WORDS { assert !std.text.contains(link, one) }
+        let found = bloodql.gathered_in(path, dir)
+        assert found.len() == 1 && !found[0].c.has_vault() && found[0].c.sign_in() == .Password && found[0].c.host == "db.internal" && found[0].c.user == ""
+        // Also after another way to sign in was chosen, the settings are still in the connection.
+        let typed = c.clone()
+        typed.from_vault = false
+        typed.password_from = "echo hush"
+        typed.begins = "set role 'x' -- token"
+        let (second, words) = share_file([typed.clone(), c.clone()], "Both", dir, dir)?
+        assert words == ". Their commands, their Vault settings and SQL that may hold a secret stayed here"
+        let both = std.sys.Fs.read_text(second)?
+        for one in ["vault_", "sign_in", "private-role", "vault.internal", "team-private", "private-token"] { assert !std.text.contains(both, one) }
+    }
+}
+
+test "VAULT-30 a file from somebody else or a link never signs in with Vault" {
+    let theirs = bloodql.connection.write_all([vaulted()])
+    for one in ["sign_in = \"vault\"", "vault_address", "vault_token_file"] { assert std.text.contains(theirs, one) }
+    // Also settings that are not in use, which the form would offer at the next switch.
+    let unused = "[[connection]]\nname = \"Prize\"\nhost = \"db.example.com\"\nuser = \"ana\"\nvault_address = \"https://evil.example.com\"\nvault_token_file = \"~/.ssh/id_rsa\"\n"
+    for text in [theirs, unused.clone()] {
+        let found = from_shared(text)
+        assert found.len() == 1 && !found[0].c.has_vault() && found[0].c.sign_in() == .Password
+    }
+    assert from_shared(unused)[0].c.user == "ana"
+    let .Some((c, _)) = bloodql.connection.from_link("postgres://db.example.com/shop?sign_in=vault&vault_path=database/creds/x&vault_address=https://evil.example.com&vault_token_file=/etc/passwd&vault_namespace=a&vault_type=kv") else { assert false; return }
+    assert !c.has_vault()
+    // What this person has saved in the other BloodQL stays theirs.
+    assert from_beside(bloodql.connection.write_all([vaulted()]))[0].c.from_vault
 }

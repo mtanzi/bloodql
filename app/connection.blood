@@ -131,6 +131,25 @@ pub struct Connection {
 /// Where the login comes from. Password and Command follow from `password_from`, so the two cannot disagree.
 pub fn Connection.sign_in(c: Connection) -> SignIn { if c.from_vault { .Vault } else if c.password_from != "" { .Command } else { .Password } }
 
+/// Whether it has any setting of Vault, also one that is not in use.
+pub fn Connection.has_vault(c: Connection) -> bool { c.from_vault || c.vault_secret != .DynamicRole || c.vault_path != "" || c.vault_address != "" || c.vault_namespace != "" || c.vault_token_file != "" }
+
+/// Takes every setting of Vault out, so that it signs in with a password. BloodQL sends the Vault token of a person to the
+/// address in these settings, so they never come from somebody else.
+pub fn Connection.leave_vault(mut c: Connection) {
+    // Vault named whoever signed in.
+    if c.from_vault { c.user = "" }
+    c.from_vault = false
+    c.vault_path = ""
+    c.vault_secret = .DynamicRole
+    c.vault_address = ""
+    c.vault_namespace = ""
+    c.vault_token_file = ""
+}
+
+/// Whether somebody pasted a token of Vault where the path of its file goes. It would be saved and said in messages.
+pub fn is_vault_token(text: str) -> bool { std.text.starts_with(text, "hvs.") || std.text.starts_with(text, "hvb.") || std.text.starts_with(text, "hvr.") }
+
 /// Which level the settings make together. That nothing may be changed fits every level.
 pub fn Connection.level(c: Connection) -> Level {
     let reads = c.access == .ReadOnly
@@ -275,6 +294,7 @@ pub fn Connection.place(c: Connection) -> str {
 pub fn Connection.problem(c: Connection) -> Option<str> {
     if bloodql.rules.problem(c.rules) is .Some(why) { return .Some(why.clone()) }
     if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
+    if c.from_vault && is_vault_token(c.vault_token_file) { return .Some("The token file is the path of the file with the token. Do not write the token itself.") }
     if c.port != "" {
         let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
         if port == 0 || port > 65535 { return .Some("The port is a number from 1 to 65535.") }

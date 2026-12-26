@@ -148,7 +148,7 @@ fn folder_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.s
             mine.proxy = c.proxy.clone(); mine.server_name = c.server_name.clone(); if c.proxy != "" || c.ssh != "" { mine.proxy_command = "" }
             mine.begins = c.begins.clone(); mine.stop_after = c.stop_after; mine.rest_after = c.rest_after; mine.single = c.single; mine.rules = c.rules.clone()
             c = move mine
-        } else { c.password_from = ""; c.proxy_command = "" }
+        } else { c.password_from = ""; c.proxy_command = ""; c.leave_vault() }
         // SQL that runs in every session is seen before it is saved.
         let was = if saved is .Some(i) { s.connections[i].begins.clone() } else { "" }
         let ruled = if saved is .Some(i) { s.connections[i].rules != c.rules } else { c.rules.len() > 0 }

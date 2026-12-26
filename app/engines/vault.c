@@ -418,6 +418,9 @@ static int ask_vault(Session *s, const VaultWhere *where, const char *api_path, 
     else if (!sendable(where->namespace_)) fail(r, "vault-address", "The Vault namespace has a sign in it that cannot be sent. Check it.");
     else if (*where->cacert && access(where->cacert, R_OK) != 0) fail(r, "vault-certificate", "The CA file in VAULT_CACERT could not be read. Check the path.");
     else if (!*where->token_file) fail(r, "vault-token-file", "There is no home folder to find the Vault token in. Name the token file in the connection.");
+    // A token written where its file goes would be said in the message about that file.
+    else if (!strncmp(where->token_file, "hvs.", 4) || !strncmp(where->token_file, "hvb.", 4) || !strncmp(where->token_file, "hvr.", 4))
+        fail(r, "vault-token-file", "The Vault token file is written as a token. Write the path of the file that holds it.");
     else if ((wrong = read_token(where->token_file, token, MOST_TOKEN))) {
         snprintf(text, sizeof text, wrong, where->token_file);
         fail(r, "vault-token-file", text);

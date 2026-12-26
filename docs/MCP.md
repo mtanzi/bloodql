@@ -11,7 +11,7 @@ codex mcp add bloodql -- bloodql mcp
 
 On a Mac the program is inside the app, so write `/Applications/BloodQL.app/Contents/MacOS/BloodQL` in place of the last `bloodql`.
 
-Then ask it to add a connection. BloodQL opens the filled in form, and you type the password and save.
+Then ask it to add a connection. BloodQL opens the filled in form, and you type the password and save. Sign in with Vault and its settings are yours alone. An agent cannot set or read them, since BloodQL sends your Vault token to the address in them.
 
 ## You decide what it may do
 

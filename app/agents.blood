@@ -574,6 +574,7 @@ test "AGENT-24 what cannot run in a transaction is known by its words" {
 }
 
 priv fn add(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    no_vault(args)?
     let link = text_of(args, "link")
     let .Some((c, password)) = bloodql.connection.from_link(link) else { fail No { why: "This is not a link BloodQL knows. It looks like postgres://user@host:5432/database, or the path of a SQLite file." } }
     if password != "" { fail No { why: "Leave the password out of the link. The person types it in BloodQL." } }
@@ -913,6 +914,7 @@ priv fn protected(old: bloodql.connection.Connection, args: std.json.Value) -> b
 }
 
 priv fn protect(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    no_vault(args)?
     let old = find(s, text_of(args, "connection"))?
     let now = protected(old, args)?
     if now == old { return "${old.name} is protected like that already." }
@@ -1086,6 +1088,11 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             // It may hold a secret of its own, and no agent needs it.
             if c.password_from != "" { c.password_from = "a command of the person" }
             if c.proxy_command != "" { c.proxy_command = "a command of the person" }
+            // Where Vault is and what is read there is the person's own, like a command. That it signs in with Vault is said.
+            if c.vault_path != "" { c.vault_path = "a setting of the person" }
+            if c.vault_address != "" { c.vault_address = "a setting of the person" }
+            if c.vault_namespace != "" { c.vault_namespace = "a setting of the person" }
+            if c.vault_token_file != "" { c.vault_token_file = "a setting of the person" }
             // Somebody may have written a key right into the SQL.
             c.begins = bloodql.rules.without_text(c.begins, c.kind)
             for i in 0..c.rules.len() { c.rules[i].with = bloodql.rules.without_text(c.rules[i].with, c.kind) }
@@ -1324,6 +1331,8 @@ priv fn note(mut s: Server, tool: str, args: std.json.Value, problem: str) needs
     if text_of(args, "value") != "" { about = "$about = ${text_of(args, "value")}" }
     // A password an agent put into a link is refused, and does not end up here either.
     if bloodql.connection.from_link(about) is .Some((_, password)) { if password != "" { about = "A link with a password in it" } }
+    // Nor does whatever an agent wrote for Vault, which may be a token.
+    if asks_vault(about) { about = "A link with Vault settings in it" }
     let changes = args.get("changes") catch { _ => std.json.Value.Null }
     if changes is .List { .. } { for one in all_items(changes) { about.push("${if about == "" { "" } else { "; " }}${text_of(one, "sql")}") } }
     bloodql.store.make_folder(s.folder)

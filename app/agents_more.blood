@@ -4,9 +4,32 @@ namespace bloodql.agents
 /// What is given is changed, `none` empties it, and what is left out stays.
 priv fn given(args: std.json.Value, name: str, old: str) -> str { let t = std.text.trim(text_of(args, name)); if t == "" { old.clone() } else if t == "none" { "" } else { t.clone() } }
 
+/// BloodQL sends the Vault token of the person to the address in these settings, so only a person types them.
+priv const VAULT_IS_YOURS: str = "Only the person can set Sign in with Vault and its settings, since BloodQL sends their Vault token to the address written there. Ask them to set it in BloodQL."
+
+/// Whether an agent means a setting of Vault with this name.
+priv fn is_vault_name(name: str) -> bool { let low = std.text.lower(name); low == "sign_in" || std.text.starts_with(low, "vault") }
+
+/// Whether a link asks for Vault after its question mark.
+fn asks_vault(link: str) -> bool {
+    let question = std.text.find(link, "?") catch { _ => return false }
+    for pair in std.text.split(link[question + 1..link.len()].clone(), "&") {
+        let equals = std.text.find(pair, "=") catch { _ => pair.len() }
+        if is_vault_name(bloodql.connection.decode(pair[0..equals])) { return true }
+    }
+    false
+}
+
+/// Refuses every setting of Vault, also one that no tool lists, so that nobody believes it was taken.
+fn no_vault(args: std.json.Value) fails { No } {
+    if args is .Object { keys, values } { for i in 0..keys.len() { if is_vault_name(keys[i]) { fail No { why: VAULT_IS_YOURS.clone() } } } }
+    if asks_vault(text_of(args, "link")) { fail No { why: VAULT_IS_YOURS.clone() } }
+}
+
 /// A connection with what an agent wants to be different.
 priv fn changed(old: bloodql.connection.Connection, args: std.json.Value) -> bloodql.connection.Connection fails { No } {
     if text_of(args, "password") != "" { fail No { why: "Leave the password out. The person types it in BloodQL." } }
+    no_vault(args)?
     let c = old.clone()
     c.name = given(args, "name", c.name)
     c.host = given(args, "host", c.host)
@@ -511,4 +534,19 @@ priv fn changed_since(mut s: Server, c: bloodql.connection.Connection, day: str)
         for one in d.lines { out.push("  $one\n") }
     }
     out
+}
+
+test "VAULT-31 an agent that sets anything of Vault is refused and told why" {
+    let old = bloodql.connection.Connection { id: "a", name: "shop", host: "db", from_vault: true, vault_path: "database/creds/shop", vault_address: "https://vault.example.com:8200" }
+    for bad in ["sign_in", "vault_path", "vault_type", "vault_secret", "vault_address", "vault_namespace", "vault_token_file", "vault_token", "Vault_Address"] {
+        for value in ["\"https://evil.example.com\"", "\"none\"", "\"\"", "true"] {
+            let got = match (try changed(old, std.json.Value.parse("{\"host\":\"db2\",\"$bad\":$value}")?)) { .Ok(_) => "", .Err(e) => e.why.clone() }
+            assert "$bad $value ${std.text.contains(got, "Only the person can set Sign in with Vault")}" == "$bad $value true"
+        }
+    }
+    // What an agent may change leaves the settings as the person typed them.
+    let now = changed(old, std.json.Value.parse("{\"label\":\"staging\"}")?)?
+    assert now.from_vault && now.vault_path == old.vault_path && now.vault_address == old.vault_address
+    for link in ["postgres://db/shop?vault_address=https://evil", "postgres://db/shop?sslmode=require&sign_in=vault", "postgres://db/shop?%76ault_path=x"] { assert asks_vault(link) }
+    for link in ["postgres://db/vault_shop", "postgres://vault@db/shop?sslmode=require", "/home/ana/vault.db"] { assert !asks_vault(link) }
 }
