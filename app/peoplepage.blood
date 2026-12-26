@@ -98,7 +98,10 @@ priv fn right_change(mut s: State, who: str, name: str, sql: str, on: bool) {
 }
 
 /// Whether somebody is who this connection signs in as.
-priv fn is_me(s: State, p: bloodql.people.Person) -> bool { match s.current { .Some(c) => p.signs_in && (if c.user == "" { kind_of(s) == .ClickHouse && p.name == "default" } else { c.user == p.name }), .None => false } }
+priv fn is_me(s: State, p: bloodql.people.Person) -> bool {
+    let user = login_name(s)
+    s.current is .Some(_) && p.signs_in && (if user == "" { kind_of(s) == .ClickHouse && p.name == "default" } else { user == p.name })
+}
 
 /// Why nothing about people can change here.
 priv fn people_locked(s: State, p: bloodql.people.Person) -> Option<str> {

@@ -128,10 +128,10 @@ static bool pg_open(Session *s, Result *r) {
     free(key);
     // Values given later win, so a connection text cannot turn off what BloodQL relies on.
     // What comes before it is only used when the text does not say it. A silent server is given up after ten seconds.
-    const char *keys[] = { "connect_timeout", "dbname", "password", "client_encoding", "application_name", "fallback_application_name",
+    const char *keys[] = { "connect_timeout", "dbname", "password", "user", "client_encoding", "application_name", "fallback_application_name",
                            "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout",
                            "sslpassword", "host", "hostaddr", tunnel ? "port" : NULL, NULL };
-    const char *values[] = { "10", s->target, s->password && *s->password ? s->password : NULL, "UTF8", "BloodQL", "BloodQL",
+    const char *values[] = { "10", s->target, s->password && *s->password ? s->password : NULL, s->user, "UTF8", "BloodQL", "BloodQL",
                              "30", "10", "3", "30000",
                              *opens ? opens : NULL, tunnel ? s->server_name : names, tunnel ? "127.0.0.1" : places, local, NULL };
     PGconn *c = PQconnectdbParams(keys, values, 1);

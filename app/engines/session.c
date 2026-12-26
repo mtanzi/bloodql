@@ -4,6 +4,7 @@
 #include "hiding.h"
 #include "lease.h"
 #include "script.h"
+#include "wire.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -499,12 +500,35 @@ static void explain_far_side(const Session *s, Result *r) {
     }
 }
 
+char *session_user(const Session *s, const char *otherwise) {
+    return s->user ? copy_text(s->user) : wire_setting(s->target, "user", otherwise);
+}
+
+// Every connection to the database asks again. A login that is held for a lease comes back at once, and after the
+// longest time of its role there is a new user.
+static bool vault_sign_in(Session *s, Result *r) {
+    const VaultFrom *v = s->vault;
+    VaultAsk ask = { .address = v->address, .namespace_ = v->namespace_, .token_file = v->token_file, .path = v->path, .kind = v->kind };
+    VaultLogin login;
+    if (!vault_hold(s, v->connection, &ask, s->window, &login, r)) return false;
+    pthread_mutex_lock(&s->lock);
+    secret_wipe(s->user);
+    secret_wipe(s->password);
+    s->user = login.user;
+    s->password = login.password;
+    pthread_mutex_unlock(&s->lock);
+    login.user = login.password = NULL;
+    vault_forget(&login);
+    return true;
+}
+
 bool session_open(Session *s, Result *r) {
     pthread_mutex_lock(&s->lock);
     s->turn++;
     pthread_mutex_unlock(&s->lock);
     for (bool again = false; ; again = true) {
         bool kept = false;
+        if (s->vault && !vault_sign_in(s, r)) return false;
         if (s->asks) {
             char *password = command_password(s, s->asks, again, &kept, r);
             if (!password) return false;
@@ -615,7 +639,7 @@ static void *session_main(void *arg) {
         r->ticket = q->ticket;
         r->flow = q->flow;
         s->began = now_micros();
-        if (!s->conn && !s->asks && !*s->password && *s->secret) {
+        if (!s->conn && !s->asks && !s->vault && !*s->password && *s->secret) {
             char *kept = keyring_read(s->secret);
             if (kept) { free(s->password); s->password = kept; }
         }
@@ -692,6 +716,15 @@ static void *session_main(void *arg) {
     secret_wipe(s->key_password);
     free(s->papers);
     free(s->asks);
+    secret_wipe(s->user);
+    if (s->vault) {
+        free(s->vault->connection);
+        free(s->vault->path);
+        free(s->vault->address);
+        free(s->vault->namespace_);
+        free(s->vault->token_file);
+        free(s->vault);
+    }
     if (s->start) free_request(s->start);
     free(s->said.data);
     pthread_mutex_destroy(&s->lock);
@@ -898,6 +931,40 @@ void bql_password_from(uint64_t id, const uint8_t *command, size_t len) {
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&all);
+}
+
+// The login comes from Vault, which has to be said before the first request. `connection` is the name it is held under.
+void bql_vault_from(uint64_t id, const uint8_t *connection, size_t connection_len, const uint8_t *path, size_t path_len, uint32_t kind,
+                    const uint8_t *address, size_t address_len, const uint8_t *space, size_t space_len, const uint8_t *file, size_t file_len) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        if (!s->vault) {
+            s->vault = must(calloc(1, sizeof *s->vault));
+            *s->vault = (VaultFrom){ copy_bytes(connection, connection_len), copy_bytes(path, path_len), copy_bytes(address, address_len),
+                                     copy_bytes(space, space_len), copy_bytes(file, file_len), (int)kind };
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+}
+
+// The user that Vault gave this session, or nothing. Only the name, never the password.
+int64_t bql_signed_in(uint64_t id, uint8_t *out, size_t cap) {
+    int64_t n = 0;
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        if (s->user) {
+            n = (int64_t)strlen(s->user);
+            if ((size_t)n <= cap) memcpy(out, s->user, (size_t)n);
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+    return n;
 }
 
 // More about the way there, which has to be said before the first request. `what` is 0 for a proxy, 1 for a program that

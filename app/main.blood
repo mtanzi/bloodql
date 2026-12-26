@@ -304,6 +304,8 @@ pub struct State {
     answer: str = ""
     /// The user name, for a connection that came without one.
     answer_user: str = ""
+    /// The user that Vault gave the open connection, only while it is open.
+    signed: str = ""
     link_problem: str = ""
     /// A new connection being tried, with its password. Saved only once it works.
     trying: Option<(bloodql.connection.Connection, str)> = .None

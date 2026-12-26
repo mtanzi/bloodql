@@ -50,6 +50,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.failed = false
     if s.session != 0 { bloodql.db.Engines.close(s.session) }
     s.session = 0
+    s.signed = ""
     if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
     s.through = Through {}
     leave_boards(mut s)
@@ -1093,6 +1094,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.front { say_ring(mut s) }
             if s.front { let link = bloodql.db.link_next(); if link != "" { came(mut s, link, mut c) } }
             collect(mut s)
+            note_signed(mut s)
             if s.handed != "" && s.current is .Some(_) && s.session != 0 { given_open(mut s) }
             pick_go_on(mut s, mut c)
             if sign_look(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusSign) }

@@ -260,7 +260,7 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
     if (p.bad) return refuse(r, "The server did not answer the way MySQL does.");
 
     bool tls = wire_wants_tls(s->target);
-    char *user = wire_setting(s->target, "user", ""), *database = wire_setting(s->target, "dbname", "");
+    char *user = session_user(s, ""), *database = wire_setting(s->target, "dbname", "");
     const char *password = s->password ? s->password : "";
     uint32_t flags = LONG_PASSWORD | FOUND_ROWS | LONG_FLAG | PROTOCOL_41 | TRANSACTIONS | SECURE_CONNECTION | MULTI_RESULTS | PLUGIN_AUTH | LONG_AUTH;
     flags |= (can & NO_EOF) | (tls ? TLS : 0) | (*database ? WITH_DATABASE : 0);
@@ -428,7 +428,7 @@ void mysql_reach(Session *s, Reach *to) {
     const char *v = strncmp(c->version, "5.5.5-", 6) ? c->version : c->version + 6;
     sscanf(v, "%d.%d", &to->major, &to->minor);
     snprintf(to->named, sizeof to->named, "%s", v);
-    char *host = wire_setting(s->target, "host", "localhost"), *port = wire_setting(s->target, "port", "3306"), *user = wire_setting(s->target, "user", "");
+    char *host = wire_setting(s->target, "host", "localhost"), *port = wire_setting(s->target, "port", "3306"), *user = session_user(s, "");
     char *mode = wire_setting(s->target, "sslmode", "require"), *root = wire_setting(s->target, "sslrootcert", ""), *cert = wire_setting(s->target, "sslcert", ""), *key = wire_setting(s->target, "sslkey", "");
     char local[8];
     if (c->wire.tunnel) snprintf(local, sizeof local, "%d", tunnel_port(c->wire.tunnel));

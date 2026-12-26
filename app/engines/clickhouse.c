@@ -159,7 +159,7 @@ static bool post(Conn *c, Session *s, const Statement *st, const char *extra, bo
         say_encoded(&url, safe.data);
         free(safe.data);
     }
-    char *host = wire_setting(s->target, "host", "localhost"), *user = wire_setting(s->target, "user", "default");
+    char *host = wire_setting(s->target, "host", "localhost"), *user = session_user(s, "default");
     char *database = wire_setting(s->target, "dbname", ""), *certificate = wire_setting(s->target, "sslcert", "");
     say(&head, "POST ");
     add(&head, url.data, url.len);

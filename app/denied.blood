@@ -25,7 +25,7 @@ fn grant_for(kind: bloodql.db.Kind, o: bloodql.catalog.Object, user: str, why: s
 /// The grant for the open table, when a missing right is why it stays closed.
 fn missing_grant(s: State) -> Option<str> {
     let .Some(i) = s.table else { return .None }
-    let user = match s.current { .Some(c) => c.user.clone(), .None => "" }
+    let user = login_name(s)
     if s.problem == "" || !is_denied(kind_of(s), s.problem) { return .None }
     .Some(grant_for(kind_of(s), s.has.objects[i], user, s.problem))
 }

@@ -1,0 +1,259 @@
+/// Connections that sign in with a login from Vault, the way the window uses them. What needs the lab is tagged for it
+/// and runs through `tools/vault_sign_in.py`. Nothing here prints a password, not even when it fails.
+namespace bloodql
+
+priv const SIGN_VAULT: str = "http://127.0.0.1:56420"
+priv const SIGN_ROLE: str = "database/creds/shop-reader"
+/// Tickets far from those the window gives itself.
+priv const OWN_TICKET: u64 = 900_000
+
+/// A connection to the lab's PostgreSQL 17, the one its Vault makes users on.
+priv fn sign_shop(path: str, secret: bloodql.connection.VaultSecret, token_file: str) -> bloodql.connection.Connection {
+    bloodql.connection.Connection { id: "vaulted", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, from_vault: true,
+                                    vault_path: path.clone(), vault_secret: secret, vault_address: SIGN_VAULT, vault_token_file: token_file.clone() }
+}
+
+/// The app says which window is at work before every message. A test is the one window there is.
+priv fn sign_window() needs { bloodql.db.Engines } { bloodql.db.Engines.window(State { folder: "" }.place.to_u32()) }
+
+/// The first value one statement gives, or the name of the failure and what it says.
+priv fn sign_answer(session: u64, ticket: u64, sql: str) -> (str, str, str) needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, ticket, .Read, 1, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait_for(session, ticket, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    (bloodql.db.cell(r.handle, 0, 0) ?? "", r.failure.code.clone(), r.failure.message.clone())
+}
+
+priv fn sign_user(session: u64, ticket: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let (user, _code, why) = sign_answer(session, ticket, "select current_user from orders limit 1")
+    assert why == ""
+    user
+}
+
+/// Whether the server has a user of this name, asked by its owner.
+priv fn sign_exists(user: str) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    assert user != ""
+    let s = bloodql.db.Engines.open(0, "postgres://postgres@127.0.0.1:56417/shop?sslmode=disable", "lab-only", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    let (n, _code, why) = sign_answer(s, 1, "select count(*) from pg_roles where rolname = '$user'")
+    assert why == "" && (n == "0" || n == "1")
+    n == "1"
+}
+
+/// Nothing waits for a lease to be ended, so a test does.
+priv fn sign_removed(user: str) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    for _ in 0..100 {
+        if !sign_exists(user) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+priv fn sign_told(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var_non_empty(name) ?? ""
+    assert value != ""
+    value
+}
+
+/// The password that is held for the open connection, kept outside the folder of the app for the search of its files.
+priv fn sign_note(c: bloodql.connection.Connection) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    assert bloodql.db.vault_login(s, 1, c.id, c.vault_path, c.vault_secret, c.vault_address, "", c.vault_token_file)
+    let r = bloodql.db.wait_for(s, 1, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    let password = bloodql.db.cell(r.handle, 0, 1) ?? ""
+    assert password != ""
+    let path = sign_told("BLOODQL_SIGN_SECRETS")
+    let all = std.sys.Fs.read_text(path) catch { _ => "" }
+    std.sys.Fs.write("$path", std.bytes.of_str("$all$password\n")) catch { _ => assert false }
+}
+
+test "VAULT-24 a user typed before the switch to Vault is not written down anywhere" {
+    let f = Form { c: bloodql.connection.Connection {} }
+    fill(mut f, .User, "typed-before")
+    fill(mut f, .Password, "hush")
+    choose(mut f, .SignIn, 2)
+    fill(mut f, .VaultPath, SIGN_ROLE)
+    assert ready(mut f) && f.c.user == "" && f.typed_password() == ""
+    // Nor when a file or a caller still has one.
+    let c = f.c.clone()
+    c.user = "left-over"
+    let written = bloodql.connection.write_all([c.clone()])
+    assert !std.text.contains(written, "left-over") && !std.text.contains(written, "user =")
+    assert !std.text.contains(c.target(), "user=")
+    let back = bloodql.connection.read_all("[[connection]]\nname = \"a\"\nuser = \"by-hand\"\nsign_in = \"vault\"\nvault_path = \"database/creds/shop\"\n") catch { _ => { assert false; return } }
+    assert back.len() == 1 && back[0].user == ""
+}
+
+test "VAULT-25 a failure of Vault has its name and no secret, and nothing asks for a password" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = "$dir/token"
+        std.sys.Fs.write("$token", std.bytes.of_str("very-secret-token"))?
+        // Port 1 has nothing listening on it, and the database is never asked.
+        for (address, file, name) in [("http://127.0.0.1:1", token.clone(), "vault-unreachable"), ("http://127.0.0.1:1", "$dir/none", "vault-token-file")] {
+            let c = sign_shop(SIGN_ROLE, .DynamicRole, file)
+            c.vault_address = address.clone()
+            let session = c.open("a-password-that-is-not-used")
+            defer bloodql.db.Engines.close(session)
+            let (value, code, why) = sign_answer(session, 1, "select 1")
+            assert value == "" && code == name && why != "" && why.len() < 300
+            assert !std.text.contains(why, "very-secret-token") && bloodql.db.signed_in(session) == ""
+        }
+        // A database that refuses the login gets no password prompt either, as there is nothing to type.
+        let s = State { folder: dir.clone() }
+        s.problem = "FATAL:  password authentication failed for user \"v-token-x\""
+        s.current = .Some(sign_shop(SIGN_ROLE, .DynamicRole, token))
+        assert !wants_password(s)
+        s.current = .Some(bloodql.connection.Connection { id: "typed", name: "Shop", user: "ana" })
+        assert wants_password(s)
+    }
+}
+
+@tag("lab")
+test "VAULT-25 a refused token and a wrong path are told apart, without the token" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = sign_told("BLOODQL_SIGN_TOKEN")
+        for (path, file, name) in [(SIGN_ROLE, sign_told("BLOODQL_SIGN_WRONG"), "vault-token"), ("database/creds/no-such-role", token.clone(), "vault-path")] {
+            let c = sign_shop(path, .DynamicRole, file)
+            let session = c.open("")
+            defer bloodql.db.Engines.close(session)
+            let (value, code, why) = sign_answer(session, 1, "select 1")
+            assert value == "" && code == name && why != ""
+            assert !std.text.contains(why, "not-the-token") && !std.text.contains(why, "bloodql-lab-only-token")
+        }
+    }
+}
+
+@tag("lab")
+test "VAULT-23 two connects to a dynamic role sign in as different users, and both work" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN"))
+        let s = State { folder: dir.clone() }
+        s.connections = [c.clone()]
+
+        enter(mut s, c.clone(), "")
+        let first = sign_user(s.session, OWN_TICKET)
+        assert std.text.starts_with(first, "v-")
+        // What the window shows as the user, without it being part of the connection.
+        note_signed(mut s)
+        assert login_name(s) == first && s.connections[0].user == ""
+        // Another tab has a session of its own, on the login that is held.
+        let tab = own_session(mut s)
+        assert tab != s.session && sign_user(tab, OWN_TICKET) == first
+        leave(mut s)
+        assert login_name(s) == ""
+
+        enter(mut s, c.clone(), "")
+        let second = sign_user(s.session, OWN_TICKET)
+        assert std.text.starts_with(second, "v-") && second != first
+        note_signed(mut s)
+        assert login_name(s) == second
+        leave(mut s)
+        assert sign_removed(first) && sign_removed(second)
+    }
+}
+
+@tag("lab")
+test "VAULT-24 a saved connection has no user, password or token, after connecting and after all of it" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        // The script gives this folder to the app and searches all of it afterwards.
+        let folder = sign_told("BLOODQL_SIGN_FOLDER")
+        let s = State { folder: folder.clone() }
+        open_form(mut s, .None)
+        change_form(mut s) { mut f =>
+            f.c = sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN"))
+            f.c.id = ""
+            f.c.from_vault = false
+            fill(mut f, .User, "typed-before")
+            fill(mut f, .Password, "typed-password")
+            choose(mut f, .SignIn, 2)
+        }
+        // Saving a new connection opens it.
+        save_form(mut s)
+        assert s.connections.len() == 1 && s.current is .Some(_) && s.connections[0].user == ""
+        let user = sign_user(s.session, OWN_TICKET)
+        assert std.text.starts_with(user, "v-")
+        let saved = std.sys.Fs.read_text("$folder/connections.toml")?
+        assert std.text.contains(saved, "sign_in = \"vault\"")
+        for one in ["user =", "typed-before", "typed-password", user.clone()] { assert !std.text.contains(saved, one) }
+        assert known_password(s, s.connections[0].id) == ""
+        sign_note(s.connections[0].clone())
+        leave(mut s)
+        assert bloodql.store.save(folder, s.connections)
+        assert bloodql.store.load(folder)?[0].user == ""
+        bloodql.db.Engines.finish()
+        assert sign_removed(user)
+    }
+}
+
+@tag("lab")
+test "VAULT-26 a static role and a KV secret sign in with the user that Vault gives, on every engine" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = sign_told("BLOODQL_SIGN_TOKEN")
+        for (path, secret, user) in [("database/static-creds/shop-static", bloodql.connection.VaultSecret.StaticRole, "vault_static"), ("secret/data/shop", .Kv, "vault_kv")] {
+            let c = sign_shop(path, secret, token.clone())
+            let session = c.open("")
+            defer bloodql.db.Engines.close(session)
+            assert sign_user(session, 1) == user && bloodql.db.signed_in(session) == user
+        }
+        // The script writes the login of the lab's reader as a secret. MySQL and ClickHouse have it too.
+        for (kind, port, tls, sql, want) in [(bloodql.db.Kind.MySql, "56490", bloodql.connection.Tls.Required, "select current_user()", "reader@%"),
+                                             (.ClickHouse, "56426", .Off, "select currentUser()", "reader")] {
+            let c = sign_shop("secret/data/reader", .Kv, token.clone())
+            c.kind = kind
+            c.port = port.clone()
+            c.tls = tls
+            let session = c.open("")
+            defer bloodql.db.Engines.close(session)
+            let (got, _code, why) = sign_answer(session, 1, sql)
+            assert "$kind $got $why" == "$kind $want "
+        }
+    }
+}
+
+@tag("lab")
+test "VAULT-27 closing, testing and removing a connection leave no database user behind" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN"))
+        let s = State { folder: dir.clone() }
+        s.connections = [c.clone()]
+        enter(mut s, c.clone(), "")
+        let open = sign_user(s.session, OWN_TICKET)
+
+        // A test of the connection has a login of its own, which is given back at once. The open one stays.
+        open_form(mut s, .Some(0))
+        test_form(mut s)
+        let .Some(f) = s.form else { assert false; return }
+        let done = bloodql.db.wait_for(f.testing, TEST, 60_000)
+        let handle = done.handle
+        tested(mut s, done)
+        bloodql.db.Engines.free(handle)
+        let .Some(g) = s.form else { assert false; return }
+        assert g.good
+        let after = std.text.split(g.said, "signed in as ")
+        assert after.len() == 2
+        let tried = std.text.split(after[1], " ")[0].clone()
+        assert std.text.starts_with(tried, "v-") && tried != open && sign_removed(tried) && sign_exists(open)
+        close_form(mut s)
+
+        leave(mut s)
+        assert sign_removed(open)
+
+        enter(mut s, c.clone(), "")
+        let again = sign_user(s.session, OWN_TICKET)
+        forget_connection(mut s, 0)
+        assert s.connections.len() == 0 && sign_removed(again)
+        bloodql.db.Engines.finish()
+        assert bloodql.db.vault_complaint() == ""
+    }
+}

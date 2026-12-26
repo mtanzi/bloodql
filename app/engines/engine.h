@@ -98,6 +98,13 @@ typedef struct Request {
 
 typedef struct Session Session;
 
+// Where a session gets its login from Vault. `connection` is the name the login is held under, see `lease.h`, and the
+// rest is what `VaultAsk` in `vault.h` says.
+typedef struct {
+    char *connection, *path, *address, *namespace_, *token_file;
+    int kind;
+} VaultFrom;
+
 typedef struct {
     // Both return false and fill `r` with the reason when they fail.
     bool (*open)(Session *s, Result *r);
@@ -139,6 +146,10 @@ struct Session {
     char *papers;
     // A command that prints the password, or null, and what runs in every session before anything else, or null.
     char *asks;
+    // Where the login comes from when it is Vault, or null, and the user that Vault gave last. `password` then holds its
+    // password, and both are only ever in memory.
+    VaultFrom *vault;
+    char *user;
     struct Request *start;
     bool starting;
     // How long reading may take, and after how many seconds without work the connection is closed. Zero is no limit.
@@ -181,6 +192,9 @@ struct Session {
 };
 
 extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, vault_engine;
+
+// The user to sign in as, which is the one from Vault or else the one the connection text names. The caller frees it.
+char *session_user(const Session *s, const char *otherwise);
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);
