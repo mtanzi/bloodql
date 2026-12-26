@@ -55,6 +55,14 @@ pub enum Tls { Off, Required, CheckCertificate, Full }
 
 pub fn Tls.name(t: Tls) -> str { match t { .Off => "Off", .Required => "Required", .CheckCertificate => "Check certificate", .Full => "Full check" } }
 
+/// Where the login of a connection comes from.
+@derive(Copy, Eq, Show)
+pub enum SignIn { Password, Command, Vault }
+
+/// The kind of secret that is read from Vault.
+@derive(Copy, Eq, Show)
+pub enum VaultSecret { DynamicRole, StaticRole, Kv }
+
 @derive(Eq)
 pub struct Connection {
     pub id: str = ""
@@ -100,6 +108,13 @@ pub struct Connection {
     pub server_name: str = ""
     /// A command that prints the password, and SQL that runs in every session before anything else.
     pub password_from: str = ""
+    /// Whether the login comes from Vault, and how to ask for it. Only settings, never a token or anything Vault gave.
+    pub from_vault: bool = false
+    pub vault_path: str = ""
+    pub vault_secret: VaultSecret = .DynamicRole
+    pub vault_address: str = ""
+    pub vault_namespace: str = ""
+    pub vault_token_file: str = ""
     pub begins: str = ""
     /// After how many seconds reading is stopped, and after how many minutes without work it disconnects. Zero is never.
     pub stop_after: u64 = 0
@@ -112,6 +127,9 @@ pub struct Connection {
     pub rules: Vec<bloodql.rules.Rule> = []
     pub values: Vec<bloodql.rules.Value> = []
 }
+
+/// Where the login comes from. Password and Command follow from `password_from`, so the two cannot disagree.
+pub fn Connection.sign_in(c: Connection) -> SignIn { if c.from_vault { .Vault } else if c.password_from != "" { .Command } else { .Password } }
 
 /// Which level the settings make together. That nothing may be changed fits every level.
 pub fn Connection.level(c: Connection) -> Level {
@@ -463,6 +481,13 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "proxy_command", c.proxy_command)
         push_line(mut out, "server_name", c.server_name)
         push_line(mut out, "password_from", c.password_from)
+        // The other two sources are not written, so that older files stay as they are.
+        if c.from_vault { push_line(mut out, "sign_in", "vault") }
+        push_line(mut out, "vault_path", c.vault_path)
+        if c.from_vault || c.vault_secret != .DynamicRole { push_line(mut out, "vault_type", match c.vault_secret { .DynamicRole => "dynamic-role", .StaticRole => "static-role", .Kv => "kv" }) }
+        push_line(mut out, "vault_address", c.vault_address)
+        push_line(mut out, "vault_namespace", c.vault_namespace)
+        push_line(mut out, "vault_token_file", c.vault_token_file)
         push_line(mut out, "begins_with", c.begins)
         if c.stop_after != 0 { out.push("stop_after = ${c.stop_after}\n") }
         if c.rest_after != 0 { out.push("rest_after = ${c.rest_after}\n") }
@@ -530,6 +555,13 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             proxy_command: item.get_str("proxy_command") ?? ""
             server_name: item.get_str("server_name") ?? ""
             password_from: item.get_str("password_from") ?? ""
+            // Anything but Vault is told by `password_from`, as in files from before there was a choice.
+            from_vault: (item.get_str("sign_in") ?? "") == "vault"
+            vault_path: item.get_str("vault_path") ?? ""
+            vault_secret: match item.get_str("vault_type") ?? "" { "static-role" => .StaticRole, "kv" => .Kv, _ => .DynamicRole }
+            vault_address: item.get_str("vault_address") ?? ""
+            vault_namespace: item.get_str("vault_namespace") ?? ""
+            vault_token_file: item.get_str("vault_token_file") ?? ""
             begins: item.get_str("begins_with") ?? ""
             stop_after: std.num.min<u64>(std.num.max<i64>(item.get_int("stop_after") ?? 0, 0).to_u64(), 86_400)
             rest_after: std.num.min<u64>(std.num.max<i64>(item.get_int("rest_after") ?? 0, 0).to_u64(), 1_440)
@@ -605,6 +637,34 @@ test "GUARD-03 the settings of a level are kept, and anything unclear is the saf
     let .Some((far, _)) = from_link("postgres://ana@db.example.com/shop") else { assert false; return }
     let .Some((near, _)) = from_link("postgres://ana@localhost/shop") else { assert false; return }
     assert far.level() == .Careful && far.access == .ReadOnly && near.level() == .Open
+}
+
+test "CONN-32 each sign-in source comes back the same" {
+    let password = Connection { id: "p", name: "Shop" }
+    let command = Connection { id: "c", name: "Shop", password_from: "op read \"op://Work/shop\"" }
+    let vault = Connection { id: "v", name: "Shop", from_vault: true, vault_path: "database/creds/shop", vault_address: "https://vault.example.com:8200", vault_namespace: "team/shop", vault_token_file: "~/.vault-token" }
+    assert password.sign_in() == .Password && command.sign_in() == .Command && vault.sign_in() == .Vault
+    for secret in [VaultSecret.DynamicRole, .StaticRole, .Kv] {
+        let one = vault.clone()
+        one.vault_secret = secret
+        let back = read_all(write_all([password.clone(), command.clone(), one.clone()])) catch { _ => { assert false; return } }
+        assert back.len() == 3 && back[0] == password && back[1] == command && back[2] == one
+        assert back[0].sign_in() == .Password && back[1].sign_in() == .Command && back[2].sign_in() == .Vault
+    }
+}
+
+test "CONN-32 a file from before sign-in sources loads as it did, and is written without them" {
+    let old = read_all("[[connection]]\nname = \"a\"\n\n[[connection]]\nname = \"b\"\npassword_from = \"echo hush\"\n") catch { _ => { assert false; return } }
+    assert old.len() == 2 && old[0].sign_in() == .Password && old[1].sign_in() == .Command && old[1].password_from == "echo hush"
+    let text = write_all(old)
+    assert !std.text.contains(text, "sign_in") && !std.text.contains(text, "vault")
+}
+
+test "CONN-32 a sign-in source that is not understood is told by the command" {
+    for value in ["\"Vault\"", "\"keychain\"", "\"\"", "3", "true", "[\"vault\"]", "\"password\"", "\"command\""] {
+        let odd = read_all("[[connection]]\nname = \"a\"\nsign_in = $value\nvault_type = $value\n\n[[connection]]\nname = \"b\"\nsign_in = $value\npassword_from = \"echo hush\"\n") catch { _ => { assert false; return } }
+        assert odd.len() == 2 && odd[0].sign_in() == .Password && odd[1].sign_in() == .Command && odd[0].vault_secret == .DynamicRole
+    }
 }
 
 test "LINK-01 a pasted link fills in everything" {

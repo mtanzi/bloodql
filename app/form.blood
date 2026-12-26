@@ -481,7 +481,7 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
 fn same_server(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> bool {
     a.id == b.id && a.kind == b.kind && a.target() == b.target() && a.ssh == b.ssh && a.ssh_key == b.ssh_key && a.ssh_jump == b.ssh_jump && a.ssh_agent == b.ssh_agent
         && a.proxy == b.proxy && a.proxy_command == b.proxy_command && a.server_name == b.server_name
-        && a.password_from == b.password_from && a.begins == b.begins && a.stop_after == b.stop_after && a.rest_after == b.rest_after && a.single == b.single
+        && a.password_from == b.password_from && a.from_vault == b.from_vault && a.vault_path == b.vault_path && a.vault_secret == b.vault_secret && a.vault_address == b.vault_address && a.vault_namespace == b.vault_namespace && a.vault_token_file == b.vault_token_file && a.begins == b.begins && a.stop_after == b.stop_after && a.rest_after == b.rest_after && a.single == b.single
         // What runs after connecting may change something only where changes are allowed.
         && (a.begins == "" || (a.access == .ReadOnly) == (b.access == .ReadOnly))
 }

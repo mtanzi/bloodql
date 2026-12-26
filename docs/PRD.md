@@ -95,6 +95,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | C11 | Start-up SQL per connection, plus role, search path and time zone. | Runs after every reconnect. |
 | C26 | A link such as `bloodql://open?connection=Shop&table=orders` opens the app at a connection, a table and a filter. | A link from a stranger never runs a statement, and it says what it wants to open first. |
 | C27 | Open and edit a SQLite file on another computer over SSH. | The file is never damaged when the line breaks, and another program that has it open is respected. |
+| C28 | A saved connection records where its login comes from, which is a password, a command or HashiCorp Vault. For Vault it keeps the path of the secret, its type, the address, the namespace and the token file. | Each comes back as it was saved, older files load as before, and no token or fetched password is in the file. |
 
 ### SSH and private networks
 
