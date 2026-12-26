@@ -7,14 +7,26 @@
     bin/lab psql NAME [ARG ...]  open the server's own psql, which our client is checked against
     bin/lab break NAME HOW       cut, slow, stop, or expire-cert
     bin/lab fix NAME             undo every break
+
+The server called vault is a HashiCorp Vault in dev mode at http://127.0.0.1:56420, connected to pg17.
+It keeps everything in memory and its token, VAULT_TOKEN below, is only good for this lab.
+
+    database/creds/shop-reader        makes a new user that may read the shop, for 1 minute, renewable up to 5
+    database/static-creds/shop-static the password of the user vault_static, which Vault chooses
+    secret/data/shop                  a KV version 2 secret with the user vault_kv and its password
+
+It can be broken with cut, slow or stop. It speaks plain HTTP, so it has no certificate to expire.
 """
 
 import concurrent.futures
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CERTIFICATES = os.path.join(ROOT, "build", "lab", "certificates")
@@ -39,6 +51,14 @@ SERVERS = {
     "ch26": (56426, "clickhouse/clickhouse-server@sha256:30aaf1793584875cc525690af0bb7c8efe96523fc1346e03a29fd9345e1a292d"),
 }
 
+# Not one of SERVERS, which are the databases. It comes with them and is connected to one of them.
+VAULT = "vault"
+VAULT_PORT = 56420
+VAULT_DATABASE = "pg17"
+VAULT_NETWORK = "bloodql-lab-vault"
+VAULT_TOKEN = "bloodql-lab-only-token"
+VAULT_IMAGE = "hashicorp/vault:2.2.3@sha256:df86384e9c87a4b5fdabfd7440a2f00ca5689cbc78742278d53900dec781bf0f"
+
 
 class Refused(Exception):
     pass
@@ -52,8 +72,8 @@ def docker(*arguments, check=True, **options):
 
 
 def container(name):
-    if name not in SERVERS:
-        raise Refused(f"{name} is not a lab server. They are {', '.join(SERVERS)}.")
+    if name not in SERVERS and name != VAULT:
+        raise Refused(f"{name} is not a lab server. They are {', '.join([*SERVERS, VAULT])}.")
     return f"bloodql-lab-{name}"
 
 
@@ -83,6 +103,8 @@ def is_clickhouse(name):
 
 def link(name, database="shop", user=None, password=PASSWORD):
     container(name)
+    if name == VAULT:
+        return f"http://127.0.0.1:{VAULT_PORT}"
     if is_mysql(name):
         return f"mysql://{user or 'root'}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
     if is_clickhouse(name):
@@ -214,6 +236,92 @@ def wait_until_ready(name):
     raise Refused(f"{name} did not start. See docker logs {full}")
 
 
+def vault_request(method, path, body=None, token=VAULT_TOKEN):
+    """One request to the lab's Vault. Returns the status and what it said."""
+    request = urllib.request.Request(f"{link(VAULT)}/v1/{path}", method=method, headers={"X-Vault-Token": token},
+                                     data=None if body is None else json.dumps(body).encode())
+    # Never through a proxy of the computer's own.
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as answer:
+            status, said = answer.status, answer.read()
+    except urllib.error.HTTPError as answer:
+        status, said = answer.code, answer.read()
+    return status, json.loads(said) if said.strip() else {}
+
+
+def vault_write(path, body=None, method="POST"):
+    status, said = vault_request(method, path, body)
+    if status >= 300:
+        raise Refused(f"Vault refused {path}. {'; '.join(said.get('errors', []))}")
+    return said
+
+
+def wait_for_vault():
+    for _ in range(300):
+        try:
+            if vault_request("GET", "sys/health")[0] == 200:
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise Refused(f"{VAULT} did not start. See docker logs {container(VAULT)}")
+
+
+def vault_network():
+    """The network on which Vault finds its database, but only if this lab made it."""
+    found = docker("network", "inspect", "-f", '{{index .Labels "' + LABEL + '"}}', VAULT_NETWORK, check=False)
+    if found.returncode:
+        return None
+    if found.stdout.strip() != VAULT:
+        raise Refused(f"A network called {VAULT_NETWORK} exists, but the lab did not make it, so it is left alone.")
+    return VAULT_NETWORK
+
+
+def on_vault_network(full):
+    return VAULT_NETWORK in docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", full).stdout
+
+
+def configure_vault():
+    """Everything Vault holds is in memory, so this is done after every start. Running it twice changes nothing
+    but the password of the static user."""
+    database = ours(VAULT_DATABASE)
+    if not on_vault_network(database):
+        docker("network", "connect", VAULT_NETWORK, database)
+    with open(os.path.join(ROOT, "lab", "vault.sql")) as f:
+        psql(VAULT_DATABASE, "-q", "-f", "-", input=f.read())
+    if "database/" not in vault_write("sys/mounts", method="GET")["data"]:
+        vault_write("sys/mounts/database", {"type": "database"})
+    vault_write("database/config/shop", {
+        "plugin_name": "postgresql-database-plugin", "allowed_roles": "shop-reader,shop-static",
+        "connection_url": f"postgresql://{{{{username}}}}:{{{{password}}}}@{database}:5432/shop?sslmode=disable",
+        "username": "vault_admin", "password": PASSWORD})
+    vault_write("database/roles/shop-reader", {
+        "db_name": "shop", "default_ttl": "1m", "max_ttl": "5m",
+        "creation_statements": ["create role \"{{name}}\" login password '{{password}}' valid until '{{expiration}}' in role shop_reading"],
+        "revocation_statements": ["drop role if exists \"{{name}}\""]})
+    # Made anew, so that Vault's password is the one in the database even after the database was made again.
+    vault_write("database/static-roles/shop-static", method="DELETE")
+    vault_write("database/static-roles/shop-static", {"db_name": "shop", "username": "vault_static", "rotation_period": "24h"})
+    vault_write("secret/data/shop", {"data": {"username": "vault_kv", "password": "lab-only-kv"}})
+
+
+def up_vault():
+    up(VAULT_DATABASE)
+    was = running(VAULT)
+    full = ours(VAULT)
+    if full and not was:
+        fix(VAULT)
+        return f"{VAULT} is up again"
+    if not full:
+        if not vault_network():
+            docker("network", "create", "--label", f"{LABEL}={VAULT}", VAULT_NETWORK)
+        docker("run", "-d", "--name", container(VAULT), "--label", f"{LABEL}={VAULT}", "--network", VAULT_NETWORK,
+               "-p", f"127.0.0.1:{VAULT_PORT}:8200", "--cap-add", "IPC_LOCK", "-e", f"VAULT_DEV_ROOT_TOKEN_ID={VAULT_TOKEN}", VAULT_IMAGE)
+    wait_for_vault()
+    configure_vault()
+    return f"{VAULT} is already up" if was else f"{VAULT} is up at {link(VAULT)}"
+
+
 def add_objects(name):
     """A second database with one of every kind of thing in it. Made once, then only read."""
     if is_clickhouse(name):
@@ -234,6 +342,8 @@ def add_objects(name):
 
 
 def up(name):
+    if name == VAULT:
+        return up_vault()
     if running(name):
         add_objects(name)
         return f"{name} is already up"
@@ -281,6 +391,15 @@ def up(name):
 
 def down(name):
     full = ours(name)
+    if name == VAULT:
+        if full:
+            docker("rm", "-f", "-v", full)
+        if vault_network():
+            database = ours(VAULT_DATABASE)
+            if database and on_vault_network(database):
+                docker("network", "disconnect", VAULT_NETWORK, database)
+            docker("network", "rm", VAULT_NETWORK)
+        return f"{name} is gone" if full else f"{name} was not running"
     if not full:
         return f"{name} was not running"
     docker("rm", "-f", "-v", full)
@@ -309,6 +428,8 @@ def break_it(name, how):
     if how == "stop":
         docker("stop", "-t", "0", full)
         return f"{name} is stopped"
+    if how == "expire-cert" and name == VAULT:
+        raise Refused(f"{VAULT} has no certificate. It can be broken with cut, slow or stop.")
     if how == "expire-cert":
         use_certificate(name, "expired")
         return f"{name} now has an expired certificate"
@@ -320,11 +441,20 @@ def fix(name):
     if not full:
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     docker("unpause", full, check=False)
+    # Vault's database has to be there before it can be connected to again.
+    if name == VAULT:
+        up(VAULT_DATABASE)
     docker("start", full)
-    wait_until_ready(name)
+    if name == VAULT:
+        wait_for_vault()
+    else:
+        wait_until_ready(name)
     if "netem" in network(name, "qdisc show dev eth0").stdout:
         network(name, "qdisc del dev eth0 root")
-    use_certificate(name, "good")
+    if name == VAULT:
+        configure_vault()
+    else:
+        use_certificate(name, "good")
     return f"{name} is fixed"
 
 
@@ -335,17 +465,23 @@ def every(action, names):
             print(line, flush=True)
 
 
+def databases_first(action, names):
+    """Vault is connected to a database, so it is left until the databases are done."""
+    every(action, [name for name in names if name != VAULT])
+    every(action, [name for name in names if name == VAULT])
+
+
 def main(arguments):
     command, rest = (arguments[0], arguments[1:]) if arguments else ("help", [])
     if command == "up":
         [container(name) for name in rest]
         make_certificates()
-        every(up, rest or SERVERS)
+        databases_first(up, rest or [*SERVERS, VAULT])
     elif command == "down":
         [container(name) for name in rest]
-        every(down, rest or SERVERS)
+        databases_first(down, rest or [*SERVERS, VAULT])
     elif command == "status":
-        for name in SERVERS:
+        for name in [*SERVERS, VAULT]:
             print(f"{name}  {'up  ' + link(name) if running(name) else 'down'}")
     elif command == "link" and len(rest) == 1:
         print(link(*rest))

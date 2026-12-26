@@ -12,9 +12,9 @@ After a change in `app/engines/helper.py`, run `python3 tools/embed.py`.
 
 ## Test
 
-    bin/lab up                starts Postgres 14 to 19, MySQL and ClickHouse in containers, with the same data every time
+    bin/lab up                starts Postgres 14 to 19, MySQL, ClickHouse and a Vault in containers, with the same data every time
     bin/lab status            lists them with the link to each
-    bin/lab break pg15 slow   breaks one server. It can be cut, slow, stop or expire-cert
+    bin/lab break pg15 slow   breaks one server. It can be cut, slow, stop or expire-cert (Vault has no certificate)
     bin/lab fix pg15          undoes every break
     . bin/env && blood test app/reach.blood     runs the tests of one file
     bin/regression            runs every scenario and writes one report

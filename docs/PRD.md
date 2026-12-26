@@ -590,6 +590,7 @@ When you say **run the regression test**, an agent starts the databases, runs ev
 | G8 | A scenario that passes and fails without a change counts as a failure. | No automatic second try that hides it. |
 | G9 | The lab only touches containers it started itself, and refuses any other address. | A real connection in your settings can never be used by a test. |
 | G10 | Steps for all of this are in `AGENTS.md`. | A new agent can run the regression from that file alone. |
+| G11 | The lab runs a HashiCorp Vault in dev mode, on this computer only, connected to the lab's PostgreSQL 17. It gives out a short-lived user at `database/creds/shop-reader`, the password of a fixed user at `database/static-creds/shop-static`, and a KV version 2 secret at `secret/data/shop`. | `bin/lab up` starts it, `bin/lab status` lists it with its address, each login signs in to the database, and `bin/lab break vault` with cut, slow or stop can be undone. |
 
 ### Scenarios for every engine
 
