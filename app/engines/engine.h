@@ -103,6 +103,7 @@ typedef struct Session Session;
 typedef struct {
     char *connection, *path, *address, *namespace_, *token_file;
     int kind;
+    char *cacert, *user_key, *password_key;
 } VaultFrom;
 
 typedef struct {

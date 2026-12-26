@@ -82,8 +82,9 @@ def serving(ends="yes"):
 
 
 def started():
-    """Starting a Vault that is up sets it up again, so that only happens when it lacks the short role."""
-    if lab.running(lab.VAULT) and lab.vault_request("GET", "database/roles/shop-brief")[0] == 200:
+    """Starting a Vault that is up sets it up again, so that only happens when it lacks the short role or the last of
+    the secrets."""
+    if lab.running(lab.VAULT) and all(lab.vault_request("GET", path)[0] == 200 for path in ("database/roles/shop-brief", "kv1/shop-named")):
         return
     subprocess.run([sys.executable, lab.__file__, "up", lab.VAULT], check=True, capture_output=True)
 

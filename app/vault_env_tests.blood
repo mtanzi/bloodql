@@ -8,7 +8,7 @@ struct Got { why: str = "", message: str = "", user: str = "", password: str = "
 priv fn ask(path: str, address: str, token_file: str) -> Got needs { bloodql.db.Engines, std.sys.Clock } {
     let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
     defer bloodql.db.Engines.close(s)
-    assert bloodql.db.vault_fetch(s, 1, path, .Kv, address, "", token_file)
+    assert bloodql.db.vault_fetch(s, 1, path, .Kv2, address, "", token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)
     defer bloodql.db.Engines.free(r.handle)
     Got { why: r.failure.code.clone(), message: r.failure.message.clone(), user: bloodql.db.cell(r.handle, 0, 0) ?? "", password: bloodql.db.cell(r.handle, 0, 1) ?? "" }
@@ -57,4 +57,27 @@ test "VAULT-12 a Vault that says a little now and then is given up on" {
         let took = std.sys.Clock.now() - began
         assert took > 15_000_000_000 && took < 30_000_000_000
     }
+}
+
+@tag("lab")
+test "VAULT-45 the CA certificate of a connection wins over a wrong VAULT_CACERT" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        // The lab's Vault by way of HTTPS, with a certificate of its own. `VAULT_CACERT` names another CA.
+        let address = told("BLOODQL_VAULT_TLS")
+        let token = told("BLOODQL_VAULT_LAB_TOKEN_FILE")
+        refused(ask_trusting(address, token, ""), "vault-certificate")
+        let got = ask_trusting(address, token, told("BLOODQL_VAULT_TLS_CA"))
+        assert got.why == "" && got.user == "vault_kv"
+        refused(ask_trusting(address, token, "/not/there.pem"), "vault-certificate")
+    }
+}
+
+priv fn ask_trusting(address: str, token_file: str, ca: str) -> Got needs { bloodql.db.Engines, std.sys.Clock, std.sys.Env } {
+    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    // The front takes the namespace off, since the lab's Vault is not one with namespaces.
+    assert bloodql.db.vault_fetch_with(s, 1, "secret/data/shop", .Kv2, address, "", token_file, bloodql.db.VaultMore { ca: ca.clone() })
+    let r = bloodql.db.wait_for(s, 1, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    Got { why: r.failure.code.clone(), message: r.failure.message.clone(), user: bloodql.db.cell(r.handle, 0, 0) ?? "", password: bloodql.db.cell(r.handle, 0, 1) ?? "" }
 }

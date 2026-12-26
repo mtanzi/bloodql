@@ -57,7 +57,8 @@ def tested(environment, tags):
 def main():
     started()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home, vault_secrets.serving() as vault, \
-            vault_client.serving(vault_client.StandIn, "unknown") as untrusted, noting(os.path.join(home, "asked")) as port:
+            vault_client.serving(vault_client.StandIn, "unknown") as untrusted, noting(os.path.join(home, "asked")) as port, \
+            vault_client.tls_front(home) as (front, front_ca):
         folder = os.path.join(home, "settings")
         os.mkdir(folder, 0o700)
         token, wrong, secrets, told = (os.path.join(home, name) for name in ("token", "wrong", "secrets", "told"))
@@ -67,7 +68,8 @@ def main():
         environment = {name: value for name, value in os.environ.items() if not name.startswith("VAULT_")}
         expired, limited = vault_client.lab_tokens(home)
         environment.update({"BLOODQL_SIGN_EXPIRED": expired, "BLOODQL_SIGN_LIMITED": limited, "BLOODQL_SIGN_UNTRUSTED": untrusted,
-                            "BLOODQL_SIGN_PORT": port, "BLOODQL_SIGN_ASKED": os.path.join(home, "asked")})
+                            "BLOODQL_SIGN_PORT": port, "BLOODQL_SIGN_ASKED": os.path.join(home, "asked"),
+                            "BLOODQL_SIGN_TLS": front, "BLOODQL_SIGN_TLS_CA": front_ca})
         environment.update({"BLOOD_NO_VERDICT_CACHE": "1", "BLOODQL_SIGN_TOKEN": token, "BLOODQL_SIGN_WRONG": wrong,
                             "BLOODQL_SIGN_FOLDER": folder, "BLOODQL_SIGN_SECRETS": secrets,
                             "BLOODQL_SIGN_PROXY": vault.address, "BLOODQL_SIGN_SAID": told})

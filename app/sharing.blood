@@ -201,11 +201,12 @@ test "CONN-29 a file from somebody else brings no command, and its SQL is seen b
 /// A connection that signs in with Vault, with something in every setting of it.
 priv fn vaulted() -> bloodql.connection.Connection {
     bloodql.connection.Connection { id: "v", name: "Shop", host: "db.internal", database: "shop", user: "left-over", from_vault: true, vault_path: "database/creds/private-role",
-                                    vault_secret: .Kv, vault_address: "https://vault.internal:8200", vault_namespace: "team-private", vault_token_file: "~/private-token" }
+                                    vault_secret: .Kv2, vault_address: "https://vault.internal:8200", vault_namespace: "team-private", vault_token_file: "~/private-token",
+                                    vault_ca: "~/private-ca.pem", vault_user_key: "private-user-key", vault_password_key: "private-pass-key" }
 }
 
 /// What must not be in anything that leaves this computer.
-priv const VAULT_WORDS: [str; 7] = ["vault_", "sign_in", "private-role", "vault.internal", "team-private", "private-token", "left-over"]
+priv const VAULT_WORDS: [str; 10] = ["vault_", "sign_in", "private-role", "vault.internal", "team-private", "private-token", "left-over", "private-ca", "private-user-key", "private-pass-key"]
 
 test "VAULT-29 a shared connection has no settings of Vault, in a file or in a link" {
     provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
@@ -228,13 +229,13 @@ test "VAULT-29 a shared connection has no settings of Vault, in a file or in a l
         let (second, words) = share_file([typed.clone(), c.clone()], "Both", dir, dir)?
         assert words == ". Their commands, their Vault settings and SQL that may hold a secret stayed here"
         let both = std.sys.Fs.read_text(second)?
-        for one in ["vault_", "sign_in", "private-role", "vault.internal", "team-private", "private-token"] { assert !std.text.contains(both, one) }
+        for one in ["vault_", "sign_in", "private-role", "vault.internal", "team-private", "private-token", "private-ca", "private-user-key", "private-pass-key"] { assert !std.text.contains(both, one) }
     }
 }
 
 test "VAULT-30 a file from somebody else or a link never signs in with Vault" {
     let theirs = bloodql.connection.write_all([vaulted()])
-    for one in ["sign_in = \"vault\"", "vault_address", "vault_token_file"] { assert std.text.contains(theirs, one) }
+    for one in ["sign_in = \"vault\"", "vault_address", "vault_token_file", "vault_ca", "vault_username_key", "vault_password_key"] { assert std.text.contains(theirs, one) }
     // Also settings that are not in use, which the form would offer at the next switch.
     let unused = "[[connection]]\nname = \"Prize\"\nhost = \"db.example.com\"\nuser = \"ana\"\nvault_address = \"https://evil.example.com\"\nvault_token_file = \"~/.ssh/id_rsa\"\n"
     for text in [theirs, unused.clone()] {
@@ -242,7 +243,7 @@ test "VAULT-30 a file from somebody else or a link never signs in with Vault" {
         assert found.len() == 1 && !found[0].c.has_vault() && found[0].c.sign_in() == .Password
     }
     assert from_shared(unused)[0].c.user == "ana"
-    let .Some((c, _)) = bloodql.connection.from_link("postgres://db.example.com/shop?sign_in=vault&vault_path=database/creds/x&vault_address=https://evil.example.com&vault_token_file=/etc/passwd&vault_namespace=a&vault_type=kv") else { assert false; return }
+    let .Some((c, _)) = bloodql.connection.from_link("postgres://db.example.com/shop?sign_in=vault&vault_path=database/creds/x&vault_address=https://evil.example.com&vault_token_file=/etc/passwd&vault_namespace=a&vault_type=kv&vault_ca=/etc/passwd&vault_username_key=a&vault_password_key=b") else { assert false; return }
     assert !c.has_vault()
     // What this person has saved in the other BloodQL stays theirs.
     assert from_beside(bloodql.connection.write_all([vaulted()]))[0].c.from_vault

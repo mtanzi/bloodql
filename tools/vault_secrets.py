@@ -113,9 +113,14 @@ def main():
         failing = [(f"echo{status}", f"database/creds/echo-{status}", "dynamic-role") for status in ECHOED]
         failing.append(("refused", "secret/data/refused", "kv"))
         saved = [connection(*one, vault.address, token) for one in working + failing]
+        # A CA file and key names of the person's own, which this role does not look at.
+        saved[0] = saved[0].rstrip("\n") + f'\nvault_ca = "{key}"\nvault_username_key = "private-user-key"\n\n'
         saved.append(connection("keyfile", "database/creds/shop-reader", "dynamic-role", vault.address, key))
         saved.append(connection("pasted", "database/creds/shop-reader", "dynamic-role", vault.address, PASTED))
-        failing += [("keyfile",), ("pasted",)]
+        # A KV secret that lacks a key the connection names. No answer to an agent says the name.
+        saved.append(connection("unnamed", "kv1/shop", "kv-v1", vault.address, token).rstrip("\n")
+                     + '\nvault_username_key = "username"\nvault_password_key = "private-pass-key"\n\n')
+        failing += [("keyfile",), ("pasted",), ("unnamed",)]
 
         env = {name: value for name, value in os.environ.items() if not name.startswith("VAULT_")}
         env.update(BLOODQL_HOME=f"{home}/config", XDG_CONFIG_HOME=f"{home}/xdg", HOME=home)
@@ -181,7 +186,9 @@ def main():
         shown = said["show"]
         files.check("VAULT-31", "An agent sees that a connection signs in with Vault and none of its settings",
                     "sign_in" in shown and "a setting of the person" in shown
-                    and not any(one in shown for one in (vault.address, "database/creds", token)), shown)
+                    and not any(one in shown for one in (vault.address, "database/creds", token, key, "private-user-key")), shown)
+        files.check("VAULT-42", "No answer to an agent names a key of a KV secret",
+                    bool(said["ask unnamed"]) and not any("private-pass-key" in one for one in said.values()), said["ask unnamed"])
 
         exported = next((word for word in said["export"].replace(". ", " ").split() if word.endswith("vaulted.toml")), "")
         exported = exported.replace("~", home, 1)

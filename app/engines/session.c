@@ -508,7 +508,8 @@ char *session_user(const Session *s, const char *otherwise) {
 // longest time of its role there is a new user.
 static bool vault_sign_in(Session *s, Result *r) {
     const VaultFrom *v = s->vault;
-    VaultAsk ask = { .address = v->address, .namespace_ = v->namespace_, .token_file = v->token_file, .path = v->path, .kind = v->kind };
+    VaultAsk ask = { .address = v->address, .namespace_ = v->namespace_, .token_file = v->token_file, .path = v->path, .kind = v->kind,
+                     .cacert = v->cacert, .user_key = v->user_key, .password_key = v->password_key };
     VaultLogin login;
     if (!vault_hold(s, v->connection, &ask, s->window, &login, r)) return false;
     pthread_mutex_lock(&s->lock);
@@ -723,6 +724,9 @@ static void *session_main(void *arg) {
         free(s->vault->address);
         free(s->vault->namespace_);
         free(s->vault->token_file);
+        free(s->vault->cacert);
+        free(s->vault->user_key);
+        free(s->vault->password_key);
         free(s->vault);
     }
     if (s->start) free_request(s->start);
@@ -935,7 +939,8 @@ void bql_password_from(uint64_t id, const uint8_t *command, size_t len) {
 
 // The login comes from Vault, which has to be said before the first request. `connection` is the name it is held under.
 void bql_vault_from(uint64_t id, const uint8_t *connection, size_t connection_len, const uint8_t *path, size_t path_len, uint32_t kind,
-                    const uint8_t *address, size_t address_len, const uint8_t *space, size_t space_len, const uint8_t *file, size_t file_len) {
+                    const uint8_t *address, size_t address_len, const uint8_t *space, size_t space_len, const uint8_t *file, size_t file_len,
+                    const uint8_t *ca, size_t ca_len, const uint8_t *user_key, size_t user_key_len, const uint8_t *password_key, size_t password_key_len) {
     pthread_mutex_lock(&all);
     Session *s = find(id);
     if (s) {
@@ -943,7 +948,8 @@ void bql_vault_from(uint64_t id, const uint8_t *connection, size_t connection_le
         if (!s->vault) {
             s->vault = must(calloc(1, sizeof *s->vault));
             *s->vault = (VaultFrom){ copy_bytes(connection, connection_len), copy_bytes(path, path_len), copy_bytes(address, address_len),
-                                     copy_bytes(space, space_len), copy_bytes(file, file_len), (int)kind };
+                                     copy_bytes(space, space_len), copy_bytes(file, file_len), (int)kind,
+                                     copy_bytes(ca, ca_len), copy_bytes(user_key, user_key_len), copy_bytes(password_key, password_key_len) };
         }
         pthread_mutex_unlock(&s->lock);
     }

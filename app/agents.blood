@@ -197,7 +197,7 @@ priv fn settled(mut s: Server, c: bloodql.connection.Connection, session: u64, m
         bloodql.db.Engines.close(session)
     }
     if done.status == .Ok { return done }
-    let why = if done.status == .Stopped { late.clone() } else { "${done.failure.message}${if done.failure.hint != "" { " ${done.failure.hint}" } else { "" }}" }
+    let why = if done.status == .Stopped { late.clone() } else { failure_words(done.failure) }
     bloodql.db.Engines.free(done.handle)
     if std.text.contains(why, "no password supplied") { fail No { why: "No password is saved for ${c.name}. The person can open it in BloodQL once and type the password. Never ask for it yourself." } }
     fail No { why }
@@ -1093,6 +1093,9 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             if c.vault_address != "" { c.vault_address = "a setting of the person" }
             if c.vault_namespace != "" { c.vault_namespace = "a setting of the person" }
             if c.vault_token_file != "" { c.vault_token_file = "a setting of the person" }
+            if c.vault_ca != "" { c.vault_ca = "a setting of the person" }
+            if c.vault_user_key != "" { c.vault_user_key = "a setting of the person" }
+            if c.vault_password_key != "" { c.vault_password_key = "a setting of the person" }
             // Somebody may have written a key right into the SQL.
             c.begins = bloodql.rules.without_text(c.begins, c.kind)
             for i in 0..c.rules.len() { c.rules[i].with = bloodql.rules.without_text(c.rules[i].with, c.kind) }

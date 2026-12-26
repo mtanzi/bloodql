@@ -99,9 +99,21 @@ def breaks():
     files.check("VAULT-04", "A Vault that was cut off, stopped or slowed works again once fixed", not wrong, wrong)
 
 
+def kv_secrets():
+    wrong = {}
+    for path, keys in (("kv1/shop", ("username", "password")), ("secret/data/shop-named", ("db_user", "db_pass")),
+                       ("kv1/shop-named", ("db_user", "db_pass"))):
+        said = read(path)
+        said = said.get("data", {}) if path.startswith("secret/") else said
+        if not all(key in said for key in keys) or not reads_the_shop({"username": said[keys[0]], "password": said[keys[1]]}):
+            wrong[path] = sorted(said)
+    files.check("VAULT-37", "The KV secrets of both versions and with other key names hold a login that works", not wrong, wrong)
+
+
 def main():
     starts()
     logins()
+    kv_secrets()
     refusals()
     breaks()
     return 1 if files.failed else 0

@@ -96,7 +96,7 @@ typedef struct {
 } Ending;
 
 static VaultWhere where_copy(const VaultWhere *w) {
-    return (VaultWhere){ copy_text(w->address), copy_text(w->namespace_), copy_text(w->cacert), copy_text(w->token_file) };
+    return (VaultWhere){ copy_text(w->address), copy_text(w->namespace_), copy_text(w->cacert), copy_text(w->token_file), w->own_ca };
 }
 
 // With the lock held.
@@ -264,7 +264,8 @@ bool vault_hold(Session *s, const char *connection, const VaultAsk *ask, uint32_
         VaultLogin fresh;
         pthread_mutex_unlock(&lock);
         int64_t asked = now();
-        bool got = vault_read_at(s, &h->where, h->path, h->kind, &fresh, r);
+        // What is held was checked above to be what `ask` names, and only `ask` has the keys of a KV secret.
+        bool got = vault_read_at(s, &h->where, ask, &fresh, r);
         pthread_mutex_lock(&lock);
         if (got) {
             // The one it takes the place of is of no use to anybody after this.

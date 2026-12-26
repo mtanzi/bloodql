@@ -15,6 +15,9 @@ It keeps everything in memory and its token, VAULT_TOKEN below, is only good for
     database/creds/shop-brief         the same for 6 seconds, renewable up to 16, to see a lease run out
     database/static-creds/shop-static the password of the user vault_static, which Vault chooses
     secret/data/shop                  a KV version 2 secret with the user vault_kv and its password
+    kv1/shop                          the same as a KV version 1 secret
+    secret/data/shop-named, kv1/shop-named
+                                      the same under the keys db_user and db_pass
 
 It can be broken with cut, slow or stop. It speaks plain HTTP, so it has no certificate to expire.
 """
@@ -308,7 +311,14 @@ def configure_vault():
     # Made anew, so that Vault's password is the one in the database even after the database was made again.
     vault_write("database/static-roles/shop-static", method="DELETE")
     vault_write("database/static-roles/shop-static", {"db_name": "shop", "username": "vault_static", "rotation_period": "24h"})
-    vault_write("secret/data/shop", {"data": {"username": "vault_kv", "password": "lab-only-kv"}})
+    # The dev server comes with version 2 at `secret/`. Version 1 has to be mounted.
+    if "kv1/" not in vault_write("sys/mounts", method="GET")["data"]:
+        vault_write("sys/mounts/kv1", {"type": "kv", "options": {"version": "1"}})
+    usual, named = {"username": "vault_kv", "password": "lab-only-kv"}, {"db_user": "vault_kv", "db_pass": "lab-only-kv"}
+    vault_write("secret/data/shop", {"data": usual})
+    vault_write("secret/data/shop-named", {"data": named})
+    vault_write("kv1/shop", usual)
+    vault_write("kv1/shop-named", named)
 
 
 def up_vault():

@@ -26,6 +26,12 @@ fn no_vault(args: std.json.Value) fails { No } {
     if asks_vault(text_of(args, "link")) { fail No { why: VAULT_IS_YOURS.clone() } }
 }
 
+/// What a failure says to an agent. What the client of Vault adds names the keys of a secret, which are the person's own
+/// like its other settings.
+fn failure_words(f: bloodql.db.Failure) -> str {
+    if f.hint == "" || std.text.starts_with(f.code, "vault-") { f.message.clone() } else { "${f.message} ${f.hint}" }
+}
+
 /// A connection with what an agent wants to be different.
 priv fn changed(old: bloodql.connection.Connection, args: std.json.Value) -> bloodql.connection.Connection fails { No } {
     if text_of(args, "password") != "" { fail No { why: "Leave the password out. The person types it in BloodQL." } }
@@ -538,7 +544,8 @@ priv fn changed_since(mut s: Server, c: bloodql.connection.Connection, day: str)
 
 test "VAULT-31 an agent that sets anything of Vault is refused and told why" {
     let old = bloodql.connection.Connection { id: "a", name: "shop", host: "db", from_vault: true, vault_path: "database/creds/shop", vault_address: "https://vault.example.com:8200" }
-    for bad in ["sign_in", "vault_path", "vault_type", "vault_secret", "vault_address", "vault_namespace", "vault_token_file", "vault_token", "Vault_Address"] {
+    for bad in ["sign_in", "vault_path", "vault_type", "vault_secret", "vault_address", "vault_namespace", "vault_token_file", "vault_token", "Vault_Address",
+                "vault_ca", "vault_username_key", "vault_password_key"] {
         for value in ["\"https://evil.example.com\"", "\"none\"", "\"\"", "true"] {
             let got = match (try changed(old, std.json.Value.parse("{\"host\":\"db2\",\"$bad\":$value}")?)) { .Ok(_) => "", .Err(e) => e.why.clone() }
             assert "$bad $value ${std.text.contains(got, "Only the person can set Sign in with Vault")}" == "$bad $value true"
@@ -549,4 +556,22 @@ test "VAULT-31 an agent that sets anything of Vault is refused and told why" {
     assert now.from_vault && now.vault_path == old.vault_path && now.vault_address == old.vault_address
     for link in ["postgres://db/shop?vault_address=https://evil", "postgres://db/shop?sslmode=require&sign_in=vault", "postgres://db/shop?%76ault_path=x"] { assert asks_vault(link) }
     for link in ["postgres://db/vault_shop", "postgres://vault@db/shop?sslmode=require", "/home/ana/vault.db"] { assert !asks_vault(link) }
+}
+
+test "VAULT-42 an agent reads neither the CA certificate nor the key names, also not from a failure" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_agent")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = bloodql.connection.Connection { id: "v", name: "Shop", host: "db", agents: .Ask, access: .Ask, from_vault: true, vault_path: "secret/data/shop", vault_secret: .Kv2,
+                                                vault_ca: "/home/ana/private-ca.pem", vault_user_key: "private-user-key", vault_password_key: "private-pass-key" }
+        assert bloodql.store.save(dir, [c.clone()])
+        let s = Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }
+        let said = answer(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_connection\",\"arguments\":{\"connection\":\"Shop\"}}}")
+        assert std.text.contains(said, "sign_in") && std.text.contains(said, "a setting of the person")
+        for one in ["private-ca", "private-user-key", "private-pass-key", "secret/data/shop"] { assert !std.text.contains(said, one) }
+    } }
+    let vault = bloodql.db.Failure { message: "No login.", code: "vault-no-login", hint: "The key private-pass-key was not found.", position: 0, statement: 0 }
+    assert failure_words(vault) == "No login."
+    let other = bloodql.db.Failure { message: "No column.", code: "42703", hint: "Do you mean name?", position: 0, statement: 0 }
+    assert failure_words(other) == "No column. Do you mean name?"
 }

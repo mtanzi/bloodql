@@ -209,7 +209,8 @@ fn asker_listed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
     if done.status != .Ok {
         s.asker.works = false
         s.asker.found = []
-        s.asker.tried = bloodql.asking.trouble(m, done.failure.code, done.failure.message, done.failure.hint)
+        // What the client of Vault adds names the keys of a secret, which stay with the person.
+        s.asker.tried = bloodql.asking.trouble(m, done.failure.code, done.failure.message, if std.text.starts_with(done.failure.code, "vault-") { "" } else { done.failure.hint })
         return
     }
     s.asker.found = bloodql.asking.models(text)

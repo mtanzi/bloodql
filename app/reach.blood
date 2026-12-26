@@ -61,15 +61,21 @@ fn vault_hint(c: bloodql.connection.Connection, code: str) -> str {
     match code {
         "vault-address" => "Check Address and Namespace in this connection. An empty field is taken from VAULT_ADDR or VAULT_NAMESPACE."
         "vault-unreachable" => "Run vault status in a terminal. A VPN may be needed, since SSH and the proxy of this connection are not used for Vault."
-        "vault-certificate" => "Set VAULT_CACERT where BloodQL is started. The CA certificate on the Encryption page is only for the database."
+        "vault-certificate" => if c.vault_ca == "" { "Name the file of the CA of Vault under CA certificate, or set VAULT_CACERT where BloodQL is started. The one on the Encryption page is only for the database." } else { "CA certificate under Sign in with has to hold the CA of Vault. Empty it to use VAULT_CACERT. The one on the Encryption page is only for the database." }
         "vault-token-file" => if c.vault_token_file == "" { "vault login writes the token to ~/.vault-token. A token that is kept elsewhere needs its file under Token file." } else { "vault login writes the token to ~/.vault-token. Empty the field Token file to read it there." }
         "vault-token" => "Run vault login in a terminal, with the same address and namespace, and test again."
-        "vault-path" => "Try vault read with this path in a terminal. A KV secret has data after the name of its engine, as in secret/data/shop."
+        "vault-path" => "Try vault read with this path in a terminal. A KV version 2 secret has data after the name of its engine, as in secret/data/shop, and version 1 does not."
         "vault-denied" => "The policy of the token needs to read this path. A dynamic role also needs to update sys/leases/renew and sys/leases/revoke."
-        "vault-no-login" => "The keys have to be called username and password. Check that Type fits the path."
+        "vault-no-login" => if c.vault_secret == .Kv2 || c.vault_secret == .Kv1 { "Check Username key and Password key in this connection, and that Type fits the path." } else { "The keys have to be called username and password. Check that Type fits the path." }
         "vault-answer" => "Check that the address leads to Vault itself and not to a sign-in page, and that vault status says it is unsealed."
         _ => ""
     }
+}
+
+/// The hint, after what Vault's client says about the keys of a KV secret. Those are names from the connection, never a
+/// value from Vault.
+fn with_missing(stage: Stage, missing: str, hint: str) -> str {
+    if stage == .Vault && missing != "" { "$missing $hint" } else { hint.clone() }
 }
 
 /// One thing to try, or nothing when the message says it already.
@@ -246,4 +252,26 @@ test "VAULT-34 every failure of Vault stops at the Vault step with its own hint"
     c.from_vault = false
     let without = steps_of(c, .None)
     assert without.len() == 5 && without[0].name == "SSH"
+}
+
+test "VAULT-44 the hint of a KV secret without a login names the key that was not found" {
+    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "secret/data/shop", vault_secret: .Kv2 }
+    let hint = to_try(c, .Vault, "vault-no-login", "What Vault said.")
+    assert std.text.contains(hint, "Username key and Password key")
+    assert with_missing(.Vault, "The key db_pass was not found.", hint) == "The key db_pass was not found. $hint"
+    assert with_missing(.Vault, "", hint) == hint
+    // What a database adds to a failure of its own is not put before a hint.
+    assert with_missing(.SignIn, "A hint of the server.", "Check the user and the password.") == "Check the user and the password."
+    c.vault_secret = .Kv1
+    assert to_try(c, .Vault, "vault-no-login", "") == hint
+    c.vault_secret = .DynamicRole
+    assert std.text.contains(to_try(c, .Vault, "vault-no-login", ""), "username and password")
+}
+
+test "VAULT-45 the hint of a certificate that is not trusted points at the field that is in use" {
+    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "database/creds/shop" }
+    assert std.text.contains(to_try(c, .Vault, "vault-certificate", ""), "set VAULT_CACERT")
+    c.vault_ca = "/home/ana/private-ca.pem"
+    let hint = to_try(c, .Vault, "vault-certificate", "")
+    assert std.text.contains(hint, "Empty it to use VAULT_CACERT") && !std.text.contains(hint, "private-ca")
 }
