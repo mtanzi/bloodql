@@ -215,6 +215,8 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py", "trust")
         if path == "app/vault_env_tests.blood":
             return path, run(sys.executable, "tools/vault_client.py")
+        if path == "app/vault_lease_tests.blood":
+            return path, run(sys.executable, "tools/vault_lease.py")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
     # The first counts everything in a database where others make their own tables for a moment. The second drops and makes

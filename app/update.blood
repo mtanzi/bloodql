@@ -57,6 +57,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     leave_server(mut s)
     close_ear(mut s)
     s.vigil = .None
+    let was = if s.current is .Some(c) { c.id.clone() } else { "" }
     s.current = .None
     s.has = bloodql.catalog.Contents {}
     s.listed = false
@@ -81,6 +82,8 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.sketch = []
     s.wants_map = 0
     close_compare(mut s)
+    // The database user that Vault made for this window goes when no other window uses it.
+    if was != "" { bloodql.db.Engines.vault_release(was, s.place.to_u32(), 0) }
 }
 
 /// Opens a connection. Without a password, the one in the system keyring is used.
@@ -446,6 +449,7 @@ fn forget_connection(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.F
     let gone = s.connections[i].id.clone()
     for one in s.connections[i].values { if one.secret { forget_password("$gone/${one.name}") } }
     if s.current is .Some(now) { if now.id == gone { leave(mut s) } }
+    bloodql.db.Engines.vault_release(gone, s.place.to_u32(), 1)
     let _ = s.connections.remove(i) catch { _ => return }
     let _ = bloodql.store.save(s.folder, s.connections)
     forget_password(gone)
@@ -1083,6 +1087,8 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         }
         .Woke => {
             listen_in(mut s)
+            let lease = bloodql.db.vault_complaint()
+            if lease != "" { tell(mut s, lease) }
             hear_news(mut s)
             if s.front { say_ring(mut s) }
             if s.front { let link = bloodql.db.link_next(); if link != "" { came(mut s, link, mut c) } }

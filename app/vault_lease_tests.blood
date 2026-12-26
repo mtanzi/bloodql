@@ -1,0 +1,353 @@
+/// The logins from Vault that are held: reused, renewed, read anew and ended. What needs the lab is tagged for it and
+/// runs through `tools/vault_lease.py`, which also serves stand-ins for Vault and looks at what was left behind.
+/// Nothing here prints a password, not even when it fails.
+namespace bloodql
+
+priv const LEASE_VAULT: str = "http://127.0.0.1:56420"
+priv const SHOP_ROLE: str = "database/creds/shop-reader"
+/// Six seconds, renewable up to sixteen.
+priv const BRIEF_ROLE: str = "database/creds/shop-brief"
+
+struct Leased { why: str = "", message: str = "", user: str = "", password: str = "", lease: str = "", seconds: str = "", renews: str = "" }
+
+/// Asks for the login that is held for a connection, as a window of the app would.
+priv fn lease_take(connection: str, path: str, secret: bloodql.connection.VaultSecret, address: str, token_file: str) -> Leased needs { bloodql.db.Engines, std.sys.Clock } {
+    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    assert bloodql.db.vault_login(s, 1, connection, path, secret, address, "", token_file)
+    let r = bloodql.db.wait_for(s, 1, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    Leased { why: r.failure.code.clone(), message: r.failure.message.clone(), user: bloodql.db.cell(r.handle, 0, 0) ?? "", password: bloodql.db.cell(r.handle, 0, 1) ?? "",
+             lease: bloodql.db.cell(r.handle, 0, 2) ?? "", seconds: bloodql.db.cell(r.handle, 0, 3) ?? "", renews: bloodql.db.cell(r.handle, 0, 4) ?? "" }
+}
+
+priv fn lease_left(connection: str) -> i64 needs { bloodql.db.Engines } { bloodql.db.Engines.vault_left(connection) }
+
+priv fn lease_release(connection: str) needs { bloodql.db.Engines } { bloodql.db.Engines.vault_release(connection, 0, 1) }
+
+/// The first value that one statement gives on an open connection, or nothing when it is refused.
+priv fn lease_answer(session: u64, ticket: u64, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, ticket, .Read, 1, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait_for(session, ticket, 30_000)
+    defer bloodql.db.Engines.free(r.handle)
+    bloodql.db.cell(r.handle, 0, 0) ?? ""
+}
+
+priv fn lease_shop(user: str, password: str) -> u64 needs { bloodql.db.Engines } {
+    bloodql.db.Engines.open(0, "postgres://$user@127.0.0.1:56417/shop?sslmode=disable", password, "", "", "")
+}
+
+/// Who the lab's PostgreSQL 17 says somebody is, or nothing when it does not let them in or read the shop.
+priv fn lease_lets_in(user: str, password: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let s = lease_shop(user, password)
+    defer bloodql.db.Engines.close(s)
+    lease_answer(s, 1, "select current_user from orders limit 1")
+}
+
+/// Whether the server has a user of this name, asked by its owner.
+priv fn lease_exists(user: str) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    assert user != ""
+    let s = lease_shop("postgres", "lab-only")
+    defer bloodql.db.Engines.close(s)
+    let n = lease_answer(s, 1, "select count(*) from pg_roles where rolname = '$user'")
+    assert n == "0" || n == "1"
+    n == "1"
+}
+
+/// Nothing waits for a lease to be ended, so a test does.
+priv fn lease_removed(user: str) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    for _ in 0..100 {
+        if !lease_exists(user) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+priv fn lease_told(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var_non_empty(name) ?? ""
+    assert value != ""
+    value
+}
+
+/// Keeps what was given, outside the folder of the app, for the search of its files afterwards.
+priv fn lease_note(logins: [Leased]) needs { std.sys.Env, std.sys.Fs } {
+    let path = lease_told("BLOODQL_LEASE_SECRETS")
+    let all = std.sys.Fs.read_text(path) catch { _ => "" }
+    let more = ""
+    for one in logins { more = "$more${one.user}\t${one.password}\n" }
+    std.sys.Fs.write("$path", std.bytes.of_str("$all$more")) catch { _ => assert false }
+}
+
+priv fn lease_step(left: i64, duration: u32, renews: u32) -> u32 needs { bloodql.db.Engines } { bloodql.db.Engines.vault_step(left, duration, renews) }
+
+test "VAULT-13 a held login is reused, renewed or read anew by the time it has left" {
+    provide { bloodql.db.Engines } {
+        // An hour is renewed in its last minute.
+        assert lease_step(3_600_000, 3600, 1) == 0 && lease_step(60_001, 3600, 1) == 0
+        assert lease_step(60_000, 3600, 1) == 1 && lease_step(1, 3600, 1) == 1
+        assert lease_step(0, 3600, 1) == 2 && lease_step(-1, 3600, 1) == 2
+        // A lease that cannot be renewed is used until the same moment, and then read anew.
+        assert lease_step(60_001, 3600, 0) == 0 && lease_step(60_000, 3600, 0) == 2
+        // A short one is renewed when a third is left, and never later than a second before its end.
+        assert lease_step(2_001, 6, 1) == 0 && lease_step(2_000, 6, 1) == 1
+        assert lease_step(1_001, 1, 1) == 0 && lease_step(1_000, 1, 1) == 1
+    }
+}
+
+priv fn lease_said(secret: bloodql.connection.VaultSecret, body: str) -> str needs { bloodql.db.Engines } {
+    let (lease, seconds, renews) = bloodql.db.vault_lease(200, secret, body)
+    "$lease $seconds $renews"
+}
+
+test "VAULT-14 only the answer of a dynamic role has a lease" {
+    provide { bloodql.db.Engines } {
+        let data = "\"data\":{\"username\":\"a\",\"password\":\"b\"}"
+        assert lease_said(.DynamicRole, "{\"lease_id\":\"database/creds/shop/x1\",\"lease_duration\":3600,\"renewable\":true,$data}") == "database/creds/shop/x1 3600 true"
+        assert lease_said(.DynamicRole, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":false,$data}") == "a/b 60 false"
+        // Without an id or a time there is nothing to renew or end.
+        for part in ["", "\"lease_id\":\"\",\"lease_duration\":60,\"renewable\":true,", "\"lease_id\":\"a/b\",\"lease_duration\":0,\"renewable\":true,",
+                     "\"lease_id\":\"a/b\",", "\"lease_duration\":60,", "\"lease_id\":\"a\\nb\",\"lease_duration\":60,"] {
+            assert lease_said(.DynamicRole, "{$part$data}") == " 0 false"
+        }
+        // Whatever Vault says beside them, a static role and a KV secret are never renewed or ended.
+        assert lease_said(.StaticRole, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,$data}") == " 0 false"
+        assert lease_said(.Kv, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,\"data\":{$data}}") == " 0 false"
+    }
+}
+
+test "VAULT-15 a login that could not be read is not held, and letting it go does nothing" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-lease")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = "$dir/token"
+        std.sys.Fs.write("$token", std.bytes.of_str("some-token"))?
+        // Port 1 has nothing listening on it.
+        let got = lease_take("nowhere", SHOP_ROLE, .DynamicRole, "http://127.0.0.1:1", token)
+        assert got.why == "vault-unreachable" && got.user == "" && got.password == "" && got.lease == ""
+        assert lease_left("nowhere") == -1
+        lease_release("nowhere")
+        lease_release("never-asked-for")
+        bloodql.db.Engines.finish()
+        assert bloodql.db.vault_complaint() == ""
+    }
+}
+
+@tag("lab")
+test "VAULT-16 a fresh login is reused, and static and KV logins are never held" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        let one = lease_take("fresh", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        let again = lease_take("fresh", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        let same = one.why == "" && one.user == again.user && one.password == again.password && one.lease == again.lease
+        assert same && one.lease != "" && one.seconds == "60" && one.renews == "true"
+        let left = lease_left("fresh")
+        assert left > 0 && left <= 60_000
+        // Every connection has a login of its own.
+        let other = lease_take("fresh-too", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert other.user != "" && other.user != one.user
+        assert lease_lets_in(one.user, one.password) == one.user
+
+        // The stand-in writes down what it is asked. It must be nothing but these reads.
+        let plain = lease_told("BLOODQL_LEASE_PLAIN")
+        for (path, secret) in [("database/static-creds/fake", bloodql.connection.VaultSecret.StaticRole), ("secret/data/fake", .Kv)] {
+            let first = lease_take("plain", path, secret, plain, token)
+            let second = lease_take("plain", path, secret, plain, token)
+            assert first.why == "" && first.user != "" && first.lease == "" && first.seconds == "0" && first.renews == "false"
+            // Read again every time, so a password that Vault has changed is not missed.
+            assert second.user != first.user
+            assert lease_left("plain") == -1
+            lease_release("plain")
+        }
+        let fixed = lease_take("plain", "database/static-creds/shop-static", .StaticRole, LEASE_VAULT, token)
+        assert fixed.user == "vault_static" && fixed.lease == "" && lease_left("plain") == -1
+
+        lease_release("fresh")
+        lease_release("fresh-too")
+        assert lease_removed(one.user) && lease_removed(other.user)
+        lease_note([one, other, fixed])
+        assert bloodql.db.vault_complaint() == ""
+    }
+}
+
+@tag("lab")
+test "VAULT-17 a session keeps working past the lease, and after its longest time a new login is read" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        let began = std.sys.Clock.now()
+        let one = lease_take("brief", BRIEF_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert one.why == "" && one.seconds == "6"
+        let session = lease_shop(one.user, one.password)
+        defer bloodql.db.Engines.close(session)
+        assert lease_answer(session, 1, "select current_user from orders limit 1") == one.user
+
+        // Past the six seconds the lease was for. Nobody has asked for anything, so it was renewed by itself.
+        std.sys.Clock.sleep(std.time.millis(8_500))
+        assert lease_answer(session, 2, "select current_user from orders limit 1") == one.user
+        // A new connection gets in too, so the user was given more time and was not only left behind.
+        assert lease_lets_in(one.user, one.password) == one.user
+        let still = lease_take("brief", BRIEF_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert still.user == one.user
+
+        // Sixteen seconds are the longest. After them the user is gone and another one is made, without a question.
+        std.sys.Clock.sleep(std.time.millis(10_000))
+        assert std.sys.Clock.now() - began > 16_000_000_000
+        assert lease_removed(one.user)
+        assert lease_lets_in(one.user, one.password) == ""
+        let next = lease_take("brief", BRIEF_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert next.why == "" && next.user != one.user && lease_lets_in(next.user, next.password) == next.user
+        lease_release("brief")
+        assert lease_removed(next.user)
+        lease_note([one, next])
+    }
+}
+
+@tag("lab")
+test "VAULT-18 a lease that is over or cannot be renewed gives way to a new login" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        // This stand-in gives leases of an hour and refuses to renew them.
+        let refusing = lease_told("BLOODQL_LEASE_REFUSING")
+        let one = lease_take("refused", "database/creds/fake", .DynamicRole, refusing, token)
+        assert one.why == "" && one.seconds == "3600"
+        // The clock moves into the last minute in place of an hour of waiting.
+        bloodql.db.Engines.vault_later(3_550)
+        let two = lease_take("refused", "database/creds/fake", .DynamicRole, refusing, token)
+        assert two.why == "" && two.user != one.user
+        lease_release("refused")
+
+        // With the real Vault, a lease that is over by the clock is not asked about but read anew.
+        let early = lease_take("over", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        bloodql.db.Engines.vault_later(61)
+        let late = lease_take("over", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert early.why == "" && late.why == "" && early.user != late.user
+        assert lease_lets_in(late.user, late.password) == late.user
+        lease_release("over")
+        assert lease_removed(late.user)
+        lease_note([early, late])
+    }
+}
+
+@tag("lab")
+test "VAULT-19 disconnecting, changing and removing a connection take the database user away" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        // Two windows use the same connection, and it stays while one of them does.
+        bloodql.db.Engines.window(1)
+        let one = lease_take("two-windows", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        bloodql.db.Engines.window(2)
+        let two = lease_take("two-windows", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert one.user != "" && two.user == one.user
+        bloodql.db.Engines.window(0)
+        bloodql.db.Engines.vault_release("two-windows", 1, 0)
+        assert lease_left("two-windows") > 0 && lease_exists(one.user)
+        bloodql.db.Engines.vault_release("two-windows", 2, 0)
+        assert lease_left("two-windows") == -1 && lease_removed(one.user)
+
+        // What was held for the connection before it was changed is ended.
+        let before = lease_take("changed", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        let after = lease_take("changed", BRIEF_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert before.user != "" && after.user != "" && before.user != after.user && lease_removed(before.user)
+        // Removed, which goes for every window.
+        bloodql.db.Engines.vault_release("changed", 1, 1)
+        assert lease_left("changed") == -1 && lease_removed(after.user)
+
+        // The way the window leaves a connection, to disconnect or to go to another one.
+        let dir = std.os.temp_dir("/tmp", "bloodql-lease")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        bloodql.db.Engines.window(1)
+        let left = lease_take("left", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        let s = State { folder: dir.clone() }
+        s.current = .Some(bloodql.connection.Connection { id: "left", name: "Shop", from_vault: true, vault_path: SHOP_ROLE })
+        leave(mut s)
+        bloodql.db.Engines.window(0)
+        assert left.user != "" && lease_left("left") == -1 && lease_removed(left.user)
+
+        // Leaving while Vault is still being asked holds nothing, whether it had begun or not.
+        for _ in 0..5 {
+            let asking = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+            assert bloodql.db.vault_login(asking, 1, "hurried", SHOP_ROLE, .DynamicRole, LEASE_VAULT, "", token)
+            bloodql.db.Engines.close(asking)
+            lease_release("hurried")
+            std.sys.Clock.sleep(std.time.millis(200))
+            assert lease_left("hurried") == -1
+        }
+
+        // Quitting ends all of them, and has done so when it is over.
+        let a = lease_take("quit-a", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        let b = lease_take("quit-b", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        bloodql.db.Engines.finish()
+        assert a.user != "" && b.user != "" && lease_left("quit-a") == -1 && lease_left("quit-b") == -1
+        assert !lease_exists(a.user) && !lease_exists(b.user)
+        lease_note([one, before, after, left, a, b])
+        assert bloodql.db.vault_complaint() == ""
+    }
+}
+
+@tag("lab")
+test "VAULT-20 a lease that cannot be ended holds nothing up and is said without a secret" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        let secret = std.sys.Fs.read_text(token) catch { _ => "" }
+        // One stand-in says no to ending a lease, and the other never answers.
+        let failing = lease_told("BLOODQL_LEASE_FAILING")
+        let one = lease_take("failing", "database/creds/fake", .DynamicRole, failing, token)
+        let began = std.sys.Clock.now()
+        lease_release("failing")
+        assert std.sys.Clock.now() - began < 500_000_000 && lease_left("failing") == -1
+        let said = ""
+        for _ in 0..100 {
+            said = bloodql.db.vault_complaint()
+            if said != "" { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        assert std.text.contains(said, "database/creds/fake")
+        assert !std.text.contains(said, secret) && !std.text.contains(said, one.password) && !std.text.contains(said, one.lease)
+        assert bloodql.db.vault_complaint() == ""
+
+        let stuck = lease_told("BLOODQL_LEASE_STUCK")
+        let two = lease_take("stuck", "database/creds/fake", .DynamicRole, stuck, token)
+        assert two.why == ""
+        let closing = std.sys.Clock.now()
+        lease_release("stuck")
+        assert std.sys.Clock.now() - closing < 500_000_000
+        // Quitting waits for Vault for a few seconds and then goes.
+        bloodql.db.Engines.finish()
+        let took = std.sys.Clock.now() - closing
+        assert took > 3_000_000_000 && took < 8_000_000_000
+    }
+}
+
+@tag("lab")
+test "VAULT-21 a login that is still held when the app ends is taken back" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        let kept = lease_take("never-let-go", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
+        assert kept.why == "" && lease_exists(kept.user)
+        // The script looks for this user once the process is gone.
+        std.sys.Fs.write("${lease_told("BLOODQL_LEASE_LEFT")}", std.bytes.of_str(kept.user)) catch { _ => assert false }
+        lease_note([kept])
+    }
+}
+
+@tag("lab")
+test "VAULT-22 no token and no password is in any file the app saves" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        // The script gives this folder to the app and searches all of it afterwards.
+        let folder = lease_told("BLOODQL_LEASE_FOLDER")
+        let c = bloodql.connection.Connection { id: "saved", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", from_vault: true,
+                                                vault_path: SHOP_ROLE, vault_address: LEASE_VAULT, vault_token_file: token.clone(), tls: .Off }
+        assert bloodql.store.save(folder, [c.clone()])
+        assert bloodql.settings.save(folder, bloodql.settings.load(folder))
+        let got = lease_take(c.id, c.vault_path, c.vault_secret, c.vault_address, c.vault_token_file)
+        assert got.why == "" && lease_lets_in(got.user, got.password) == got.user
+        let s = State { folder: folder.clone() }
+        s.connections = [c.clone()]
+        s.current = .Some(c.clone())
+        // The window that holds it leaves, which saves what it saves on the way.
+        leave(mut s)
+        assert bloodql.store.save(folder, s.connections)
+        bloodql.db.Engines.finish()
+        lease_note([got])
+    }
+}

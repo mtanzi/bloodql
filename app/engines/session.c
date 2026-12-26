@@ -2,6 +2,7 @@
 #include "begin.h"
 #include "cross.h"
 #include "hiding.h"
+#include "lease.h"
 #include "script.h"
 
 #include <ctype.h>
@@ -1332,6 +1333,7 @@ void bql_close(uint64_t id) {
 // Waits until everything is finished that must not be lost. A busy server can take many seconds to let go of a stopped
 // restore, whose half database is dropped after that.
 void bql_finish(void) {
+    vault_end_all();
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += 60;

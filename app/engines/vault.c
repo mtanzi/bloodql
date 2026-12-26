@@ -1,8 +1,9 @@
-// A client for HashiCorp Vault that only reads. The person signs in with the Vault CLI, which leaves a token in a file.
+// A client for HashiCorp Vault that reads logins, and renews and ends their leases. The person signs in with the Vault CLI, which leaves a token in a file.
 // A token helper, the program that `~/.vault` can name to keep tokens elsewhere, is not supported yet and is never run.
 // Neither the token nor a password that was read ever goes into a message, a log, an argument or a file.
 #include "vault.h"
 #include "begin.h"
+#include "lease.h"
 #include "pack.h"
 #include "read.h"
 #include "web.h"
@@ -42,6 +43,7 @@ static void fail(Result *r, const char *code, const char *message) {
 void vault_forget(VaultLogin *login) {
     secret_wipe(login->user);
     secret_wipe(login->password);
+    secret_wipe(login->lease);
     *login = (VaultLogin){ 0 };
 }
 
@@ -50,10 +52,6 @@ void vault_forget(VaultLogin *login) {
 typedef struct {
     const char *agent_address, *address, *namespace_, *cacert, *home;
 } VaultEnv;
-
-typedef struct {
-    char *address, *namespace_, *cacert, *token_file;
-} VaultWhere;
 
 static const char *either(const char *first, const char *second) {
     return first && *first ? first : second ? second : "";
@@ -77,11 +75,17 @@ static void settle(const VaultAsk *ask, const VaultEnv *env, VaultWhere *where) 
     else where->token_file = copy_text(file);
 }
 
-static void settled_free(VaultWhere *w) {
+void vault_place_free(VaultWhere *w) {
     free(w->address);
     free(w->namespace_);
     free(w->cacert);
     free(w->token_file);
+    *w = (VaultWhere){ 0 };
+}
+
+void vault_place(const VaultAsk *ask, VaultWhere *where) {
+    VaultEnv env = { getenv("VAULT_AGENT_ADDR"), getenv("VAULT_ADDR"), getenv("VAULT_NAMESPACE"), getenv("VAULT_CACERT"), getenv("HOME") };
+    settle(ask, &env, where);
 }
 
 static bool sendable(const char *text) {
@@ -181,6 +185,26 @@ static char *text_at(const char *p, const char *end) {
     return out;
 }
 
+// The number at `p`, or zero when there is none.
+static uint32_t number_at(const char *p, const char *end) {
+    uint64_t n = 0;
+    for (; p && p < end && *p >= '0' && *p <= '9' && n <= UINT32_MAX; p++) n = n * 10 + (uint64_t)(*p - '0');
+    return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
+
+// The lease of an answer, which stands beside `data`. One without an id or a time is no lease.
+static void lease_of(const char *top, const char *end, VaultLogin *login) {
+    login->lease = text_at(member(top, end, "lease_id"), end);
+    login->duration = number_at(member(top, end, "lease_duration"), end);
+    const char *renews = member(top, end, "renewable");
+    login->renewable = renews && end - renews >= 4 && !memcmp(renews, "true", 4);
+    if (login->lease && login->duration && sendable(login->lease)) return;
+    secret_wipe(login->lease);
+    login->lease = NULL;
+    login->duration = 0;
+    login->renewable = false;
+}
+
 // What an answer with this status means. Null when it gave a login, and otherwise the name of the failure. `body` has a
 // zero byte after its end.
 //
@@ -203,7 +227,11 @@ static const char *understand(int code, int kind, const char *body, size_t len, 
     }
     login->user = text_at(member(data, end, "username"), end);
     login->password = text_at(member(data, end, "password"), end);
-    if (login->user && login->password) return NULL;
+    if (login->user && login->password) {
+        // Only the lease of a dynamic role is something to renew or end.
+        if (kind == VAULT_DYNAMIC) lease_of(body, end, login);
+        return NULL;
+    }
     vault_forget(login);
     return "vault-no-login";
 }
@@ -221,14 +249,19 @@ static void explain(Result *r, const char *name, int code, const char *host, con
 // The work runs on a thread of its own. Looking up a name can take any time, and a server can send a byte now and then,
 // so the caller stops waiting after `MOST_SECONDS` and the thread clears up behind itself.
 
+// What is asked for.
+enum { ASK_READ, ASK_RENEW, ASK_REVOKE };
+
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t done;
     bool over, left;
-    char *url, *ca, *path, *headers;
+    char *url, *ca, *path, *headers, *body;
     // Its path points into `url`.
     Address at;
-    int kind;
+    int kind, what;
+    // The status of the answer, or zero when none came.
+    int status;
     VaultLogin login;
     Result *said;
 } Job;
@@ -236,6 +269,7 @@ typedef struct {
 static void job_free(Job *j) {
     vault_forget(&j->login);
     secret_wipe(j->headers);
+    free(j->body);
     free(j->url);
     free(j->ca);
     free(j->path);
@@ -263,7 +297,7 @@ static void talk(Job *j) {
         }
         goto out;
     }
-    if (!web_ask(&web, &j->at, j->headers, NULL)) {
+    if (!web_send(&web, &j->at, j->what == ASK_READ ? "GET" : "PUT", j->headers, j->body)) {
         snprintf(text, sizeof text, "Vault at %.255s did not answer. Check the address and that Vault runs.", host);
         fail(j->said, "vault-unreachable", text);
     } else {
@@ -271,9 +305,21 @@ static void talk(Job *j) {
         body = calloc(1, MOST_ANSWER + 2);
         if (!body) abort();
         size_t n = 0, got;
-        while (n <= MOST_ANSWER && (got = web_some(&web, body + n, MOST_ANSWER + 1 - n)) > 0) n += got;
-        // A status without a login in it speaks for itself. One that was cut off is not JSON.
-        const char *name = understand(web.code, j->kind, body, n, &j->login);
+        j->status = web.code;
+        // Ending a lease is answered with no body.
+        while (web.code != 204 && n <= MOST_ANSWER && (got = web_some(&web, body + n, MOST_ANSWER + 1 - n)) > 0) n += got;
+        const char *name;
+        if (j->what == ASK_READ) {
+            // A status without a login in it speaks for itself. One that was cut off is not JSON.
+            name = understand(web.code, j->kind, body, n, &j->login);
+        } else if (j->what == ASK_RENEW) {
+            const char *end = body + n;
+            bool json = web.code == 200 && n <= MOST_ANSWER && is_json(body, n);
+            if (json) lease_of(body, end, &j->login);
+            name = j->login.lease ? NULL : "vault-answer";
+        } else {
+            name = web.code == 204 || web.code == 200 ? NULL : "vault-answer";
+        }
         if (name) explain(j->said, name, web.code, host, j->path);
         wipe(body, MOST_ANSWER + 2);
     }
@@ -299,7 +345,7 @@ static void *job_main(void *arg) {
     return NULL;
 }
 
-static bool stopped(Session *s) {
+bool vault_stopped(Session *s) {
     if (!s) return false;
     pthread_mutex_lock(&s->lock);
     bool yes = s->cancelled || s->closing;
@@ -308,7 +354,7 @@ static bool stopped(Session *s) {
 }
 
 // Takes over the job, and fills `login` or `r` from it.
-static void wait_for_job(Session *s, Job *j, VaultLogin *login, Result *r) {
+static void wait_for_job(Session *s, Job *j, VaultLogin *login, int *status, Result *r) {
     pthread_t thread;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -322,7 +368,7 @@ static void wait_for_job(Session *s, Job *j, VaultLogin *login, Result *r) {
         return;
     }
     pthread_mutex_lock(&j->lock);
-    for (int tenths = 0; !j->over && tenths < MOST_SECONDS * 10 && !stopped(s); tenths++) {
+    for (int tenths = 0; !j->over && tenths < MOST_SECONDS * 10 && !vault_stopped(s); tenths++) {
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
         until.tv_nsec += 100 * 1000 * 1000;
@@ -336,61 +382,115 @@ static void wait_for_job(Session *s, Job *j, VaultLogin *login, Result *r) {
         return;
     }
     pthread_mutex_unlock(&j->lock);
+    *status = j->status;
     if (j->said->error) fail(r, j->said->code, j->said->error);
     else { *login = j->login; j->login = (VaultLogin){ 0 }; }
     job_free(j);
 }
 
-bool vault_login(Session *s, const VaultAsk *ask, VaultLogin *login, Result *r) {
+// One request to the Vault at `where`. `send` is the body of a `PUT`, or null for reading a secret. Fills `login` with
+// what was read, or with the lease that was renewed, and returns the status, or zero when no answer came.
+static int ask_vault(Session *s, const VaultWhere *where, const char *api_path, int what, const char *send, int kind, VaultLogin *login, Result *r) {
     *login = (VaultLogin){ 0 };
-    VaultEnv env = { getenv("VAULT_AGENT_ADDR"), getenv("VAULT_ADDR"), getenv("VAULT_NAMESPACE"), getenv("VAULT_CACERT"), getenv("HOME") };
-    VaultWhere where;
-    settle(ask, &env, &where);
     Job *j = calloc(1, sizeof *j);
     if (!j) abort();
     pthread_mutex_init(&j->lock, NULL);
     pthread_cond_init(&j->done, NULL);
     j->said = result_new();
-    j->kind = ask->kind;
-    j->path = copy_text(ask->path);
-    j->ca = copy_text(where.cacert);
+    j->kind = kind;
+    j->what = what;
+    j->body = send ? copy_text(send) : NULL;
+    j->path = copy_text(api_path);
+    j->ca = copy_text(where->cacert);
     Buf url = { 0 }, headers = { 0 };
     char *token = calloc(1, MOST_TOKEN);
     if (!token) abort();
-    bool path = secret_url(&url, where.address, ask->path);
+    bool path = secret_url(&url, where->address, api_path);
     j->url = url.data;
     const char *wrong;
     char text[900];
-    if (!*where.address) fail(r, "vault-address", "There is no address for Vault. Write one in the connection or set VAULT_ADDR.");
+    if (!*where->address) fail(r, "vault-address", "There is no address for Vault. Write one in the connection or set VAULT_ADDR.");
     else if (!path) fail(r, "vault-path", "The secret path could not be read. Write it like database/creds/shop.");
     // A question mark or a number sign would cut the path off.
-    else if (strpbrk(where.address, "?#") || !web_address(j->url, &j->at)) fail(r, "vault-address", "The address of Vault could not be read. Write it like https://vault.example.com:8200.");
+    else if (strpbrk(where->address, "?#") || !web_address(j->url, &j->at)) fail(r, "vault-address", "The address of Vault could not be read. Write it like https://vault.example.com:8200.");
     // Anyone on the way could read the token and the password.
     else if (!j->at.tls && !web_here(j->at.host)) fail(r, "vault-address", "The address of Vault has to start with https://, except on this computer.");
-    else if (!sendable(where.namespace_)) fail(r, "vault-address", "The Vault namespace has a sign in it that cannot be sent. Check it.");
-    else if (*where.cacert && access(where.cacert, R_OK) != 0) fail(r, "vault-certificate", "The CA file in VAULT_CACERT could not be read. Check the path.");
-    else if (!*where.token_file) fail(r, "vault-token-file", "There is no home folder to find the Vault token in. Name the token file in the connection.");
-    else if ((wrong = read_token(where.token_file, token, MOST_TOKEN))) {
-        snprintf(text, sizeof text, wrong, where.token_file);
+    else if (!sendable(where->namespace_)) fail(r, "vault-address", "The Vault namespace has a sign in it that cannot be sent. Check it.");
+    else if (*where->cacert && access(where->cacert, R_OK) != 0) fail(r, "vault-certificate", "The CA file in VAULT_CACERT could not be read. Check the path.");
+    else if (!*where->token_file) fail(r, "vault-token-file", "There is no home folder to find the Vault token in. Name the token file in the connection.");
+    else if ((wrong = read_token(where->token_file, token, MOST_TOKEN))) {
+        snprintf(text, sizeof text, wrong, where->token_file);
         fail(r, "vault-token-file", text);
     } else {
         web_say(&headers, "X-Vault-Request: true\r\nX-Vault-Token: ");
         web_say(&headers, token);
         web_say(&headers, "\r\n");
-        if (*where.namespace_) {
+        if (*where->namespace_) {
             web_say(&headers, "X-Vault-Namespace: ");
-            web_say(&headers, where.namespace_);
+            web_say(&headers, where->namespace_);
             web_say(&headers, "\r\n");
         }
         j->headers = headers.data;
     }
     wipe(token, MOST_TOKEN);
     free(token);
-    settled_free(&where);
+    int status = 0;
     // The thread owns the job from here on.
-    if (j->headers) wait_for_job(s, j, login, r);
+    if (j->headers) wait_for_job(s, j, login, &status, r);
     else job_free(j);
+    return status;
+}
+
+bool vault_read_at(Session *s, const VaultWhere *where, const char *path, int kind, VaultLogin *login, Result *r) {
+    ask_vault(s, where, path, ASK_READ, NULL, kind, login, r);
     return login->user != NULL;
+}
+
+bool vault_login(Session *s, const VaultAsk *ask, VaultLogin *login, Result *r) {
+    VaultWhere where;
+    vault_place(ask, &where);
+    bool got = vault_read_at(s, &where, ask->path, ask->kind, login, r);
+    vault_place_free(&where);
+    return got;
+}
+
+// `{"lease_id":"…"` and then `more`, which closes it.
+static char *about_lease(const char *lease, const char *more) {
+    Buf b = { 0 };
+    web_say(&b, "{\"lease_id\":\"");
+    for (const char *p = lease; *p; p++) {
+        if (*p == '"' || *p == '\\') web_push(&b, "\\", 1);
+        web_push(&b, p, 1);
+    }
+    web_say(&b, "\"");
+    web_say(&b, more);
+    return b.data;
+}
+
+int vault_renew(const VaultWhere *where, const char *lease, uint32_t increment, uint32_t *granted, bool *renewable) {
+    char more[64];
+    snprintf(more, sizeof more, ",\"increment\":%u}", increment);
+    char *send = about_lease(lease, more);
+    VaultLogin said;
+    Result *r = result_new();
+    int status = ask_vault(NULL, where, "sys/leases/renew", ASK_RENEW, send, 0, &said, r);
+    int how = said.lease ? 1 : status >= 400 && status < 500 && status != 429 ? -1 : 0;
+    if (how == 1) { *granted = said.duration; *renewable = said.renewable; }
+    vault_forget(&said);
+    result_drop(r);
+    free(send);
+    return how;
+}
+
+bool vault_revoke(const VaultWhere *where, const char *lease) {
+    // Vault answers only once the user is gone, so a failure is known.
+    char *send = about_lease(lease, ",\"sync\":true}");
+    VaultLogin said;
+    Result *r = result_new();
+    int status = ask_vault(NULL, where, "sys/leases/revoke", ASK_REVOKE, send, 0, &said, r);
+    result_drop(r);
+    free(send);
+    return status == 204 || status == 200;
 }
 
 // The engine, for asking from a session. The statement is the path, and its values are the address, the namespace, the
@@ -402,18 +502,23 @@ static bool vault_open(Session *s, Result *r) {
     return true;
 }
 
+// With a fifth value, the id of a connection, the login is the one that is held for it. See `lease.c`.
 static void vault_run(Session *s, Request *q, Result *r) {
     const Statement *st = &q->list[0];
-    if (st->params != 4 || !st->values[0] || !st->values[1] || !st->values[2] || !st->values[3]) { fail(r, "vault-answer", "The question for Vault was not complete."); return; }
+    bool complete = st->params == 4 || st->params == 5;
+    for (uint32_t i = 0; complete && i < st->params; i++) complete = st->values[i] != NULL;
+    if (!complete) { fail(r, "vault-answer", "The question for Vault was not complete."); return; }
     VaultAsk ask = { .address = st->values[0], .namespace_ = st->values[1], .token_file = st->values[2], .path = st->sql, .kind = atoi(st->values[3]) };
     VaultLogin login;
-    if (!vault_login(s, &ask, &login, r)) return;
+    if (st->params == 5 ? !vault_hold(s, st->values[4], &ask, s->window, &login, r) : !vault_login(s, &ask, &login, r)) return;
     r->secret = true;
-    result_columns(r, 2);
-    r->names[0] = copy_text("user");
-    r->names[1] = copy_text("password");
-    result_value(r, login.user, strlen(login.user), false);
-    result_value(r, login.password, strlen(login.password), false);
+    static const char *const names[] = { "user", "password", "lease", "duration", "renewable" };
+    result_columns(r, 5);
+    for (int i = 0; i < 5; i++) r->names[i] = copy_text(names[i]);
+    char seconds[16];
+    snprintf(seconds, sizeof seconds, "%u", login.duration);
+    const char *values[] = { login.user, login.password, login.lease ? login.lease : "", seconds, login.renewable ? "true" : "false" };
+    for (int i = 0; i < 5; i++) result_value(r, values[i], strlen(values[i]), false);
     r->rows = 1;
     vault_forget(&login);
 }
@@ -434,7 +539,8 @@ static int64_t answer(Buf *b, uint8_t *out, size_t room) {
     return (int64_t)n;
 }
 
-// What an answer of Vault means, as the name of the failure, the user and the password, with a 0x1e between them.
+// What an answer of Vault means, as the name of the failure, the user, the password, the lease, its seconds and whether
+// it can be renewed, with a 0x1e between them.
 int64_t bql_vault_read(uint32_t code, uint32_t kind, const uint8_t *body, size_t len, uint8_t *out, size_t room) {
     char *text = given(body, len);
     VaultLogin login = { 0 };
@@ -445,6 +551,11 @@ int64_t bql_vault_read(uint32_t code, uint32_t kind, const uint8_t *body, size_t
     buf_say(&b, login.user ? login.user : "");
     buf_say(&b, "\x1e");
     buf_say(&b, login.password ? login.password : "");
+    buf_say(&b, "\x1e");
+    buf_say(&b, login.lease ? login.lease : "");
+    char more[32];
+    snprintf(more, sizeof more, "\x1e%u\x1e%s", login.duration, login.renewable ? "true" : "false");
+    buf_say(&b, more);
     vault_forget(&login);
     free(text);
     return answer(&b, out, room);
@@ -466,7 +577,7 @@ int64_t bql_vault_settle(const uint8_t *address, size_t address_len, const uint8
         if (i) buf_say(&b, "\x1e");
         buf_say(&b, parts[i]);
     }
-    settled_free(&where);
+    vault_place_free(&where);
     for (int i = 0; i < 8; i++) free(all[i]);
     return answer(&b, out, room);
 }

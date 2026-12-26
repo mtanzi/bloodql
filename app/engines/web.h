@@ -46,6 +46,8 @@ bool web_line(Wire *w, char *out, size_t room);
 // Sends a request over a connection that is open and reads the answer up to its body. `more` holds further headers,
 // each with its line end. Without a body it is a GET. False when no answer came.
 bool web_ask(Web *web, const Address *a, const char *more, const char *body);
+// The same with a method of one's own, such as `PUT`.
+bool web_send(Web *web, const Address *a, const char *method, const char *more, const char *body);
 // Reads what has arrived of the body, at least one byte. Zero when it is over.
 size_t web_some(Web *web, char *out, size_t room);
 // Whether the next read would wait for the server.

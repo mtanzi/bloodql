@@ -15,12 +15,34 @@ typedef struct {
 
 typedef struct {
     char *user, *password;
+    // Only a dynamic role comes with a lease. For the other kinds `lease` is null, `duration` zero and nothing is renewable.
+    char *lease;
+    // How many seconds the lease lasts from when it was given.
+    uint32_t duration;
+    bool renewable;
 } VaultLogin;
+
+// Where to ask, with what a connection leaves open filled in.
+typedef struct {
+    char *address, *namespace_, *cacert, *token_file;
+} VaultWhere;
 
 // Reads the login, and gives up after a while. On failure `r` says why, `login` stays empty and `r->code` is one of
 // `vault-address`, `vault-unreachable`, `vault-certificate`, `vault-token-file`, `vault-token`, `vault-path`,
 // `vault-denied`, `vault-no-login` and `vault-answer`. `s` is only looked at to notice that somebody stopped the work,
 // and may be null. The connection to Vault never takes the SSH tunnel or the proxy of a database.
 bool vault_login(Session *s, const VaultAsk *ask, VaultLogin *login, Result *r);
-// Clears both from memory.
+// Whether somebody stopped the work of this session or is closing it. `s` may be null.
+bool vault_stopped(Session *s);
+// Clears all of it from memory.
 void vault_forget(VaultLogin *login);
+
+// The same in two steps, for whoever has to ask the same Vault again later.
+void vault_place(const VaultAsk *ask, VaultWhere *where);
+void vault_place_free(VaultWhere *where);
+bool vault_read_at(Session *s, const VaultWhere *where, const char *path, int kind, VaultLogin *login, Result *r);
+// Asks for `increment` more seconds. 1 when the lease was extended, to `granted` seconds from now, which can be fewer.
+// 0 when Vault could not be asked, so a later try can work, and -1 when Vault will not.
+int vault_renew(const VaultWhere *where, const char *lease, uint32_t increment, uint32_t *granted, bool *renewable);
+// Ends the lease, which makes Vault remove the user. False when that is not known to have happened.
+bool vault_revoke(const VaultWhere *where, const char *lease);

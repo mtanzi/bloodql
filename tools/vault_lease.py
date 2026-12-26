@@ -1,0 +1,161 @@
+"""Runs the tests of the logins from Vault that are held, and looks at what they leave behind.
+
+The stand-ins behave as no real Vault can be told to, and write down every request. Needs Docker. It starts the lab's
+Vault and its database if they are not up, and leaves them up.
+"""
+import contextlib
+import http.server
+import itertools
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import files
+import lab
+
+TESTS = "app/vault_lease_tests.blood"
+
+
+class StandIn(http.server.BaseHTTPRequestHandler):
+    """Gives a new fake login at every read, with a lease of an hour for a dynamic role. What it says to renewing and to
+    ending a lease is up to the server."""
+
+    def answer(self, status, said=None):
+        body = b"" if said is None else json.dumps(said).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.seen.append(("GET", self.path, None))
+        n = next(self.server.numbers)
+        login = {"username": f"v-fake-{n}", "password": f"stand-in-password-{n}"}
+        if self.path == "/v1/database/creds/fake":
+            self.answer(200, {"lease_id": f"database/creds/fake/{n}", "lease_duration": 3600, "renewable": True, "data": login})
+        elif self.path == "/v1/database/static-creds/fake":
+            self.answer(200, {"lease_id": "", "lease_duration": 0, "renewable": False, "data": login})
+        elif self.path == "/v1/secret/data/fake":
+            self.answer(200, {"lease_id": "", "lease_duration": 0, "renewable": False, "data": {"data": login}})
+        else:
+            self.answer(404, {"errors": []})
+
+    def do_PUT(self):
+        said = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append(("PUT", self.path, said))
+        if self.path == "/v1/sys/leases/renew":
+            self.answer(400, {"errors": ["lease is not renewable"]})
+        elif self.server.ends == "never":
+            time.sleep(15)
+        elif self.server.ends == "no":
+            self.answer(403, {"errors": ["permission denied"]})
+        else:
+            self.answer(204)
+
+    def log_message(self, *arguments):
+        pass
+
+
+class Quiet(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+@contextlib.contextmanager
+def serving(ends="yes"):
+    server = Quiet(("127.0.0.1", 0), StandIn)
+    server.seen, server.ends, server.numbers = [], ends, itertools.count(1)
+    server.address = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def started():
+    """Starting a Vault that is up sets it up again, so that only happens when it lacks the short role."""
+    if lab.running(lab.VAULT) and lab.vault_request("GET", "database/roles/shop-brief")[0] == 200:
+        return
+    subprocess.run([sys.executable, lab.__file__, "up", lab.VAULT], check=True, capture_output=True)
+
+
+def tests(environment, *arguments):
+    # What a test saw the last time says nothing about the lab now.
+    ran = subprocess.run(["sh", "-c", '. bin/env && exec blood test "$@" --timeout=120', "sh", TESTS, *arguments],
+                         cwd=lab.ROOT, env=environment, capture_output=True, text=True)
+    print(ran.stdout, end="")
+    print(ran.stderr, end="", file=sys.stderr)
+    return ran
+
+
+def users(name):
+    """How many users of this name the lab's PostgreSQL has."""
+    return lab.psql(lab.VAULT_DATABASE, "-qAtc", f"select count(*) from pg_roles where rolname = '{name}'").stdout.strip()
+
+
+def inside(folder):
+    """Every file under a folder with what is in it."""
+    for where, _, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(where, name)
+            with open(path, "rb") as f:
+                yield path, f.read()
+
+
+def main():
+    started()
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as home, serving() as plain, serving() as refusing, \
+            serving("no") as failing, serving("never") as stuck:
+        folder = os.path.join(home, "settings")
+        os.mkdir(folder, 0o700)
+        token, secrets, left = (os.path.join(home, name) for name in ("token", "secrets", "left"))
+        with open(token, "w") as f:
+            f.write(lab.VAULT_TOKEN)
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("VAULT_")}
+        environment.update({
+            "BLOOD_NO_VERDICT_CACHE": "1", "BLOODQL_LEASE_TOKEN": token, "BLOODQL_LEASE_FOLDER": folder,
+            "BLOODQL_LEASE_SECRETS": secrets, "BLOODQL_LEASE_LEFT": left, "BLOODQL_LEASE_PLAIN": plain.address,
+            "BLOODQL_LEASE_REFUSING": refusing.address, "BLOODQL_LEASE_FAILING": failing.address,
+            "BLOODQL_LEASE_STUCK": stuck.address,
+        })
+        whole = tests(environment)
+
+        asked = [(method, path) for method, path, _ in plain.seen]
+        wrong = [one for one in asked if one[0] != "GET" or one[1].startswith("/v1/sys/")]
+        files.check("VAULT-16", "Static and KV logins are never renewed or ended", asked and not wrong, wrong or asked)
+        ended = [said["lease_id"] for method, path, said in refusing.seen if path == "/v1/sys/leases/revoke"]
+        renewed = [said for method, path, said in refusing.seen if path == "/v1/sys/leases/renew"]
+        files.check("VAULT-18", "A refused renewal asks for the role's time, and the old lease is ended",
+                    renewed == [{"lease_id": "database/creds/fake/1", "increment": 3600}]
+                    and sorted(ended) == ["database/creds/fake/1", "database/creds/fake/2"], (renewed, ended))
+
+        # A process of its own, which ends while it holds a login.
+        if os.path.exists(left):
+            os.remove(left)
+        alone = tests(environment, "-k", "VAULT-21")
+        name = open(left).read() if os.path.exists(left) else ""
+        gone = bool(name) and users(name) == "0"
+        files.check("VAULT-21", "The database user of a login held at the end of the process is gone", gone, name)
+
+        given = [line.split("\t") for line in open(secrets).read().splitlines()] if os.path.exists(secrets) else []
+        hidden = [lab.VAULT_TOKEN.encode()] + [password.encode() for _, password in given if password]
+        saved = list(inside(folder))
+        said = (whole.stdout + whole.stderr + alone.stdout + alone.stderr).encode()
+        found = [path for path, text in [*saved, ("what the run printed", said)] if any(one in text for one in hidden)]
+        names = sorted(os.path.basename(path) for path, _ in saved)
+        files.check("VAULT-22", "No token and no password is in a saved file or in what was printed",
+                    len(hidden) > 1 and "connections.toml" in names and "settings.toml" in names and not found, (names, found))
+    return 1 if files.failed or whole.returncode or alone.returncode else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

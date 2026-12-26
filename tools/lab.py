@@ -12,6 +12,7 @@ The server called vault is a HashiCorp Vault in dev mode at http://127.0.0.1:564
 It keeps everything in memory and its token, VAULT_TOKEN below, is only good for this lab.
 
     database/creds/shop-reader        makes a new user that may read the shop, for 1 minute, renewable up to 5
+    database/creds/shop-brief         the same for 6 seconds, renewable up to 16, to see a lease run out
     database/static-creds/shop-static the password of the user vault_static, which Vault chooses
     secret/data/shop                  a KV version 2 secret with the user vault_kv and its password
 
@@ -292,11 +293,16 @@ def configure_vault():
     if "database/" not in vault_write("sys/mounts", method="GET")["data"]:
         vault_write("sys/mounts/database", {"type": "database"})
     vault_write("database/config/shop", {
-        "plugin_name": "postgresql-database-plugin", "allowed_roles": "shop-reader,shop-static",
+        "plugin_name": "postgresql-database-plugin", "allowed_roles": "shop-reader,shop-brief,shop-static",
         "connection_url": f"postgresql://{{{{username}}}}:{{{{password}}}}@{database}:5432/shop?sslmode=disable",
         "username": "vault_admin", "password": PASSWORD})
     vault_write("database/roles/shop-reader", {
         "db_name": "shop", "default_ttl": "1m", "max_ttl": "5m",
+        "creation_statements": ["create role \"{{name}}\" login password '{{password}}' valid until '{{expiration}}' in role shop_reading"],
+        "revocation_statements": ["drop role if exists \"{{name}}\""]})
+    # The same user for a few seconds only, so that a test can see a lease renewed and run out.
+    vault_write("database/roles/shop-brief", {
+        "db_name": "shop", "default_ttl": "6s", "max_ttl": "16s",
         "creation_statements": ["create role \"{{name}}\" login password '{{password}}' valid until '{{expiration}}' in role shop_reading"],
         "revocation_statements": ["drop role if exists \"{{name}}\""]})
     # Made anew, so that Vault's password is the one in the database even after the database was made again.
