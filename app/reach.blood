@@ -2,12 +2,14 @@
 namespace bloodql
 
 @derive(Copy, Eq, Show)
-pub enum Stage { Way, Network, Encryption, SignIn, Start }
+pub enum Stage { Vault, Way, Network, Encryption, SignIn, Start }
 
 pub struct Tried { name: str, ok: Option<bool> = .None }
 
 /// Where a connection stopped, from what the engine or the server said.
 fn stage_of(code: str, message: str) -> Stage {
+    // The client for Vault names each of its failures. What it says can name a server or a password, so it is not guessed from.
+    if std.text.starts_with(code, "vault-") { return .Vault }
     match code {
         "ssh" | "proxy" => return .Way
         "key" | "certificate" | "tls" => return .Encryption
@@ -53,10 +55,28 @@ fn plain_failure(message: str) -> str {
 
 priv fn among_words(text: str, words: [str]) -> bool { for w in words { if std.text.contains(text, w) { return true } }; false }
 
+/// One thing to try after a failure of Vault, by its name. The words are fixed, so none of them can repeat a token, a
+/// password or what Vault answered.
+fn vault_hint(c: bloodql.connection.Connection, code: str) -> str {
+    match code {
+        "vault-address" => "Check Address and Namespace in this connection. An empty field is taken from VAULT_ADDR or VAULT_NAMESPACE."
+        "vault-unreachable" => "Run vault status in a terminal. A VPN may be needed, since SSH and the proxy of this connection are not used for Vault."
+        "vault-certificate" => "Set VAULT_CACERT where BloodQL is started. The CA certificate on the Encryption page is only for the database."
+        "vault-token-file" => if c.vault_token_file == "" { "vault login writes the token to ~/.vault-token. A token that is kept elsewhere needs its file under Token file." } else { "vault login writes the token to ~/.vault-token. Empty the field Token file to read it there." }
+        "vault-token" => "Run vault login in a terminal, with the same address and namespace, and test again."
+        "vault-path" => "Try vault read with this path in a terminal. A KV secret has data after the name of its engine, as in secret/data/shop."
+        "vault-denied" => "The policy of the token needs to read this path. A dynamic role also needs to update sys/leases/renew and sys/leases/revoke."
+        "vault-no-login" => "The keys have to be called username and password. Check that Type fits the path."
+        "vault-answer" => "Check that the address leads to Vault itself and not to a sign-in page, and that vault status says it is unsealed."
+        _ => ""
+    }
+}
+
 /// One thing to try, or nothing when the message says it already.
-fn to_try(c: bloodql.connection.Connection, stage: Stage, message: str) -> str {
+fn to_try(c: bloodql.connection.Connection, stage: Stage, code: str, message: str) -> str {
     let text = std.text.lower(message)
     match stage {
+        .Vault => vault_hint(c, code)
         .Way => if c.ssh != "" && among_words(text, ["could not connect"]) { "Try ssh ${if c.ssh_jump == "" { "" } else { "-J ${std.text.replace(c.ssh_jump, " ", "")} " }}${bloodql.connection.ssh_words(c.ssh)} in a terminal. It has to work there first." } else { "" }
         .Network => if among_words(text, ["no database answers"]) { "" } else if among_words(text, ["could not translate", "could not find"]) { "Check how the host is written. A private name may need a VPN, SSH or a proxy." } else if among_words(text, ["refused"]) { "Check the port, and that the server runs and takes connections from other computers." } else if among_words(text, ["timed out", "timeout", "unreachable", "no route"]) { "A firewall may be in between. Ask whether your address is let in, or go through SSH." } else if among_words(text, ["no such file"]) { "Is the server running on this computer?" } else { "Check that this port belongs to ${c.kind.name()}." }
         .Encryption => if among_words(text, ["passphrase", "client key", "could not be read", "is not on this computer"]) { "" } else if among_words(text, ["expired"]) { "Whoever runs the server has to renew its certificate." } else if among_words(text, ["another name than"]) { "When this is the right server, type the name from its certificate on the Encryption page." } else if among_words(text, ["self-signed", "does not trust", "was refused"]) { "Choose the CA certificate of this server on the Encryption page." } else if among_words(text, ["does not support", "does not take", "not supported"]) { if c.kind == .ClickHouse || std.text.contains(text, "turn encryption off") { "" } else { "The server has no encryption. Turn it off here if you trust the network." } } else { "" }
@@ -70,6 +90,8 @@ fn steps_of(c: bloodql.connection.Connection, stopped: Option<Stage>) -> Vec<Tri
     let out: Vec<Tried> = []
     if c.kind == .Sqlite && c.ssh == "" { return out }
     let all: Vec<(Stage, str)> = []
+    // Vault is asked before anything of the database is, so it comes first.
+    if c.kind != .Sqlite && c.sign_in() == .Vault { all.push((.Vault, "Vault")) }
     if c.ssh != "" { all.push((.Way, "SSH")) } else if c.proxy != "" { all.push((.Way, "Proxy")) } else if c.proxy_command != "" { all.push((.Way, "Tunnel")) }
     if c.kind == .Sqlite { all.push((.SignIn, "File")) } else {
         all.push((.Network, "Network"))
@@ -153,7 +175,7 @@ test "CONN-26 a failed test names the step, the cause and one thing to try" {
     for (code, message, stage, tip) in said {
         let found = stage_of(code, message)
         assert found == stage
-        let words = to_try(c, found, message)
+        let words = to_try(c, found, code, message)
         assert if tip == "" { words == "" } else { std.text.starts_with(words, tip) }
     }
     // However a refusal is worded, the window still asks for the password.
@@ -193,4 +215,35 @@ test "CONN-27 a certificate says whom it is from and warns two weeks before it e
     assert std.text.starts_with(ends_soon(c, now - day, now), "Your client certificate for Shop ended on ")
     c.certificate = ""
     assert ends_soon(c, now, now) == ""
+}
+
+test "VAULT-34 every failure of Vault stops at the Vault step with its own hint" {
+    let c = bloodql.connection.Connection { host: "db", tls: .Full, ssh: "ana@far", begins: "set role analyst", from_vault: true, vault_path: "database/creds/shop" }
+    let hints: Vec<str> = []
+    for code in ["vault-address", "vault-unreachable", "vault-certificate", "vault-token-file", "vault-token", "vault-path", "vault-denied", "vault-no-login", "vault-answer"] {
+        // What Vault says can speak of certificates or of being refused, which is not the database.
+        let found = stage_of(code, "The certificate of Vault was refused while signing in.")
+        assert found == .Vault
+        let hint = to_try(c, found, code, "What Vault said.")
+        assert hint != "" && !std.text.contains(hint, "What Vault said")
+        for other in hints { assert other != hint }
+        hints.push(hint.clone())
+    }
+    // The hint says where the file is expected and what writes it, and never repeats what was typed under Token file.
+    assert std.text.contains(to_try(c, .Vault, "vault-token-file", ""), "vault login writes the token to ~/.vault-token")
+    c.vault_token_file = "hvs.pasted-token-41b7"
+    assert !std.text.contains(to_try(c, .Vault, "vault-token-file", ""), "hvs.")
+
+    let steps = steps_of(c, .Some(.Vault))
+    let names = ["Vault", "SSH", "Network", "Encryption", "Sign in", "Your SQL"]
+    assert steps.len() == names.len() && steps[0].ok == .Some(false)
+    for i in 0..steps.len() { assert steps[i].name == names[i] && (i == 0 || steps[i].ok is .None) }
+    for one in steps_of(c, .None) { assert one.ok == .Some(true) }
+    let later = steps_of(c, .Some(.SignIn))
+    assert later[0].ok == .Some(true) && later[4].ok == .Some(false)
+
+    // A connection with a password or a command has no Vault step, whatever was left under Vault.
+    c.from_vault = false
+    let without = steps_of(c, .None)
+    assert without.len() == 5 && without[0].name == "SSH"
 }

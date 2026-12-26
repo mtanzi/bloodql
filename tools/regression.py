@@ -223,7 +223,8 @@ def database_checks():
 
     # The first counts everything in a database where others make their own tables for a moment. The second drops and makes
     # again what others look at. Both run by themselves, after the rest.
-    alone = ["app/catalog_tests.blood", "app/objects_tests.blood"]
+    # The third cuts off the lab's Vault for its last tests, which others sign in with.
+    alone = ["app/catalog_tests.blood", "app/objects_tests.blood", "app/vault_sign_in_tests.blood"]
     # The compiler also runs NAME_tests.blood with NAME.blood. Both at once would make the same databases twice.
     pairs = {}
     for path in files:

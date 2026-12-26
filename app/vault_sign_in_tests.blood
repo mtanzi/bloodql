@@ -321,3 +321,124 @@ test "VAULT-32 no message of the window has the token or a password" {
         std.sys.Fs.write_atomic(sign_told("BLOODQL_SIGN_SAID"), std.text.join(said, "\n"))?
     }
 }
+
+/// What the form shows after a test of a connection.
+priv struct SignTried { good: bool = false, steps: str = "", said: str = "", advice: str = "" }
+
+/// Tests a connection that is new in the form, the way the button does.
+priv fn sign_tried(c: bloodql.connection.Connection, password: str, folder: str) -> SignTried needs { bloodql.db.Engines, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Random } {
+    let s = State { folder: folder.clone() }
+    open_form(mut s, .None)
+    change_form(mut s) { mut f =>
+        f.c = c.clone()
+        f.c.id = ""
+        if password != "" { fill(mut f, .Password, password) }
+    }
+    test_form(mut s)
+    let out = SignTried {}
+    let .Some(f) = s.form else { assert false; return out }
+    assert f.testing != 0
+    let done = bloodql.db.wait_for(f.testing, TEST, 60_000)
+    let handle = done.handle
+    tested(mut s, done)
+    bloodql.db.Engines.free(handle)
+    let .Some(g) = s.form else { assert false; return out }
+    let steps: Vec<str> = []
+    for one in g.steps { steps.push("${one.name} ${match one.ok { .Some(true) => "passed", .Some(false) => "failed", .None => "not tried" }}") }
+    out.good = g.good
+    out.steps = std.text.join(steps, ", ")
+    out.said = g.said.clone()
+    out.advice = g.advice.clone()
+    out
+}
+
+/// A failed Vault step, with its hint, and nothing of the database tried.
+priv fn sign_stopped(got: SignTried, c: bloodql.connection.Connection, name: str) needs { std.sys.Stdio } {
+    let steps = "Vault failed, Network not tried, Sign in not tried"
+    let hint = vault_hint(c, name)
+    if got.steps != steps || got.advice != hint { std.sys.Stdio.eprintln("Expected $name, got ${got.steps}. ${got.said} ${got.advice}") }
+    assert !got.good && got.steps == steps && hint != "" && got.advice == hint && got.said != ""
+}
+
+@tag("lab")
+test "VAULT-33 a test of a good Vault connection passes every step and leaves no database user" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let got = sign_tried(sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN")), "", dir)
+        assert got.good && got.steps == "Vault passed, Network passed, Sign in passed"
+        let after = std.text.split(got.said, "signed in as ")
+        assert after.len() == 2
+        let user = std.text.split(after[1], " ")[0].clone()
+        assert std.text.starts_with(user, "v-") && sign_removed(user)
+        bloodql.db.Engines.finish()
+        assert bloodql.db.vault_complaint() == ""
+    }
+}
+
+@tag("lab")
+test "VAULT-34 a failure of Vault stops the test at the Vault step and Sign in is not tried" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = sign_told("BLOODQL_SIGN_TOKEN")
+        // In the place of the database, something that writes down whoever comes.
+        let port = sign_told("BLOODQL_SIGN_PORT")
+        let asked = sign_told("BLOODQL_SIGN_ASKED")
+        let cases: [(str, str, bloodql.connection.VaultSecret, str, str); 10] = [
+            ("vault-path", "database/creds/no-such-role", .DynamicRole, SIGN_VAULT, token.clone()),
+            ("vault-address", SIGN_ROLE, .DynamicRole, "http://vault.example.com:8200", token.clone()),
+            ("vault-unreachable", SIGN_ROLE, .DynamicRole, "http://127.0.0.1:1", token.clone()),
+            ("vault-certificate", SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_UNTRUSTED"), token.clone()),
+            ("vault-token-file", SIGN_ROLE, .DynamicRole, SIGN_VAULT, "$dir/none"),
+            ("vault-token", SIGN_ROLE, .DynamicRole, SIGN_VAULT, sign_told("BLOODQL_SIGN_WRONG")),
+            ("vault-token", SIGN_ROLE, .DynamicRole, SIGN_VAULT, sign_told("BLOODQL_SIGN_EXPIRED")),
+            ("vault-denied", SIGN_ROLE, .DynamicRole, SIGN_VAULT, sign_told("BLOODQL_SIGN_LIMITED")),
+            ("vault-no-login", "secret/data/nologin", .Kv, SIGN_VAULT, token.clone()),
+            // Answered with status 200 by something that is no secret.
+            ("vault-answer", "sys/health", .DynamicRole, SIGN_VAULT, token.clone()),
+        ]
+        for (name, path, secret, address, file) in cases {
+            let c = sign_shop(path, secret, file)
+            c.vault_address = address.clone()
+            c.port = port.clone()
+            let got = sign_tried(c, "", dir)
+            sign_stopped(got, c, name)
+            for one in [token.clone(), "not-the-token"] { assert !std.text.contains(got.said, one) && !std.text.contains(got.advice, one) }
+        }
+        assert (std.sys.Fs.read_text(asked) catch { _ => "" }) == ""
+        // With a password the same port is asked, so the silence above means that nobody tried to sign in.
+        let typed = bloodql.connection.Connection { name: "Shop", host: "127.0.0.1", port: port.clone(), database: "shop", user: "ana", tls: .Off }
+        assert !sign_tried(typed, "typed-password", dir).good
+        assert (std.sys.Fs.read_text(asked) catch { _ => "" }) != ""
+    }
+}
+
+@tag("lab")
+test "VAULT-35 a test of a connection with a password has no Vault step" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = bloodql.connection.Connection { name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", user: "postgres", tls: .Off }
+        let got = sign_tried(c, "lab-only", dir)
+        assert got.good && got.steps == "Network passed, Sign in passed" && got.advice == ""
+        assert std.text.contains(got.said, "signed in as postgres on shop")
+        let refused = sign_tried(c, "not-the-password", dir)
+        assert !refused.good && refused.steps == "Network passed, Sign in failed" && refused.advice == "Check the user and the password."
+    }
+}
+
+@tag("lab")
+@tag("cut")
+test "VAULT-36 a test against a Vault that is cut off stops at the Vault step" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        sign_window()
+        let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN"))
+        sign_stopped(sign_tried(c, "", dir), c, "vault-unreachable")
+    }
+}
