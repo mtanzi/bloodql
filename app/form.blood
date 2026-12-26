@@ -2,14 +2,14 @@
 namespace bloodql
 
 @derive(Copy, Eq)
-pub enum Slot { Name, Folder, File, PasswordFrom, Begins, Host, Port, Database, User, Password, Ssh, SshKey, SshJump, SshAgent, Proxy, ProxyPassword, ProxyCommand, ServerName, KeyPassword, Ca, Certificate, CertificateKey, Clock, Minute, CronLine, Zone, To, Hook, MailHost, MailPort, MailUser, MailFrom, MailPassword, Line, TileName, RuleColumns(u64), RuleWith(u64), Given(u64), SendPath, BringPath, BringTable, BringName(u64), BackPath, BackTools, BackFrom, BackFolder, Keeps, GatherPath, GatherWords, AlsoHide, NeverHide, AskKey, AskAddress, AskModel, KeepFrom }
+pub enum Slot { Name, Folder, File, PasswordFrom, Begins, Host, Port, Database, User, Password, Ssh, SshKey, SshJump, SshAgent, Proxy, ProxyPassword, ProxyCommand, ServerName, KeyPassword, Ca, Certificate, CertificateKey, VaultPath, VaultAddress, VaultNamespace, VaultTokenFile, Clock, Minute, CronLine, Zone, To, Hook, MailHost, MailPort, MailUser, MailFrom, MailPassword, Line, TileName, RuleColumns(u64), RuleWith(u64), Given(u64), SendPath, BringPath, BringTable, BringName(u64), BackPath, BackTools, BackFrom, BackFolder, Keeps, GatherPath, GatherWords, AlsoHide, NeverHide, AskKey, AskAddress, AskModel, KeepFrom }
 
 @derive(Copy, Eq)
 pub enum Page { Server, Network, Certificates, Session, Columns, Safety }
 
 /// A choice in the form, by its place in the row of buttons.
 @derive(Copy, Eq)
-pub enum Choice { Kind, Label, Tls, Way, StopAfter, RestAfter, Single, Access, Terminal, Agents, Every, Tells, Crosses, Thens, Forms, Lates, Changes, SendForm, SendWay, SendApart, SendNames, BringSkip, BringThere, TripThere, TripAll, TripSkip, BackForm, BackWhat, BackOwners, Level, Copies, Personal, LockAfter, Assistant, PasteAs, PasteNames, PasteOnly }
+pub enum Choice { Kind, Label, Tls, Way, SignIn, VaultType, StopAfter, RestAfter, Single, Access, Terminal, Agents, Every, Tells, Crosses, Thens, Forms, Lates, Changes, SendForm, SendWay, SendApart, SendNames, BringSkip, BringThere, TripThere, TripAll, TripSkip, BackForm, BackWhat, BackOwners, Level, Copies, Personal, LockAfter, Assistant, PasteAs, PasteNames, PasteOnly }
 
 /// How a server is reached.
 @derive(Copy, Eq)
@@ -30,6 +30,8 @@ pub struct Form {
     pub key_password: str = ""
     /// The way that was chosen, before anything is filled in for it.
     pub way: Option<Route> = .None
+    /// The sign-in that was chosen. A command that is still empty would otherwise count as a password.
+    pub signing: Option<bloodql.connection.SignIn> = .None
     pub page: Page = .Server
     /// Which saved connection is being changed, or nothing for a new one.
     pub saved: Option<u64> = .None
@@ -61,6 +63,16 @@ fn Form.goes(f: Form) -> Route {
     if f.way is .Some(w) { return w }
     if f.c.proxy_command != "" { .Command } else if f.c.proxy != "" { .Proxy } else if f.c.ssh != "" { .Ssh } else { .Straight }
 }
+
+/// What the switch shows. A file has no login.
+fn Form.signs(f: Form) -> bloodql.connection.SignIn {
+    if f.c.kind == .Sqlite { return .Password }
+    if f.signing is .Some(one) { return one }
+    f.c.sign_in()
+}
+
+/// The password that was typed, only where the switch says it is the way in. A hidden one is never used or kept.
+fn Form.typed_password(f: Form) -> str { if f.signs() == .Password { f.password.clone() } else { "" } }
 
 /// The command for the password, unless it is still the one that was meant for another place.
 fn own_command(s: State, f: Form) -> str {
@@ -168,7 +180,14 @@ fn fill(mut f: Form, slot: Slot, text: str) {
         .ProxyCommand => f.c.proxy_command = text.clone()
         .ServerName => f.c.server_name = move clean
         .KeyPassword => f.key_password = unmask(f.key_password, text)
-        .PasswordFrom => f.c.password_from = text.clone()
+        .PasswordFrom => {
+            f.signing = .Some(.Command)
+            f.c.password_from = text.clone()
+        }
+        .VaultPath => f.c.vault_path = move clean
+        .VaultAddress => f.c.vault_address = move clean
+        .VaultNamespace => f.c.vault_namespace = move clean
+        .VaultTokenFile => f.c.vault_token_file = move clean
         .Begins => f.c.begins = text.clone()
         .Ca => f.c.ca = move clean
         .Certificate => f.c.certificate = move clean
@@ -242,6 +261,14 @@ fn choose(mut f: Form, what: Choice, at: u64) {
         }
         .Tls => f.c.tls = if at == 0 { .Off } else if at == 1 { .Required } else if at == 2 { .CheckCertificate } else { .Full }
         .Way => f.way = .Some(match at { 0 => .Straight, 1 => .Ssh, 2 => .Proxy, _ => .Command })
+        .SignIn => {
+            let way: bloodql.connection.SignIn = match at { 0 => .Password, 1 => .Command, _ => .Vault }
+            f.signing = .Some(way)
+            f.c.from_vault = way == .Vault
+            // Only Vault is stored as the source, and a command is what makes it Command. So leaving Command drops the command.
+            if way != .Command { f.c.password_from = "" }
+        }
+        .VaultType => f.c.vault_secret = match at { 0 => .DynamicRole, 1 => .StaticRole, _ => .Kv }
         .Access => f.c.access = if at == 0 { .ReadOnly } else if at == 1 { .Name } else { .Ask }
         .Level => f.c.guard(match at { 0 => .Open, 1 => .Careful, _ => .Paranoid })
         .Terminal => f.c.terminal = at == 1
@@ -293,6 +320,14 @@ fn ready(mut f: Form) -> bool {
         f.good = false
         return false
     }
+    // A file has no login, whatever was chosen before the engine was.
+    if f.c.kind == .Sqlite { f.signing = .None; f.c.from_vault = false; f.c.password_from = "" }
+    if f.signs() == .Vault && std.text.trim(f.c.vault_path) == "" {
+        f.said = "Fill in the secret path, or choose Password."
+        f.good = false
+        f.page = .Server
+        return false
+    }
     f.c.password_from = std.text.trim(f.c.password_from).clone()
     f.c.begins = std.text.trim(f.c.begins).clone()
     f.c.hidden = names_of(f.c.hidden)
@@ -313,7 +348,7 @@ fn test_form(mut s: State) needs { bloodql.db.Engines } {
         // Without its id nobody finds the password that was saved for another place.
         let to = g.c.clone()
         if leads_away(s, g) { to.id = ""; to.password_from = own_command(s, g) }
-        g.testing = to.open(g.password)
+        g.testing = to.open(g.typed_password())
         for (what, text) in [(3u32, g.proxy_password.clone()), (4u32, g.key_password.clone())] { bloodql.db.Engines.way(g.testing, what, text) }
         g.said = ""
         g.steps = []
@@ -449,7 +484,8 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
         g.from = .None
         s.form = .Some(move g)
     }
-    if f.password != "" { keep_password(f.c.id, f.password); remember_password(mut s, f.c.id, f.password) } else if away {
+    let password = f.typed_password()
+    if password != "" { keep_password(f.c.id, password); remember_password(mut s, f.c.id, password) } else if away {
         forget_password(f.c.id)
         let rest: Vec<(str, str)> = []
         for (id, old_one) in s.known { if id != f.c.id { rest.push((id.clone(), old_one.clone())) } }
@@ -468,13 +504,13 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
     s.link = ""
     // A new one opens at once. The open one starts again with its new settings.
     let open = f.saved is .None || connection_id(s) == f.c.id
-    if open && f.password == "" && f.proxy_password == "" && f.key_password == "" { if s.current is .Some(now) { if same_server(now, f.c) {
+    if open && password == "" && f.proxy_password == "" && f.key_password == "" { if s.current is .Some(now) { if same_server(now, f.c) {
         // Nothing about the way there changed, so everything stays open.
         take_guard(mut s, f.c)
         rules_changed(mut s)
         return
     } } }
-    if open { enter(mut s, f.c, f.password) }
+    if open { enter(mut s, f.c, password) }
 }
 
 /// Whether two versions of a connection go to the same place in the same way.
@@ -551,6 +587,28 @@ fn choice_row(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str,
     }
 }
 
+/// Who signs in and how, below where the server is.
+priv fn sign_in_fields(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let c: view bloodql.connection.Connection = f.c
+    let way = f.signs()
+    choice_row(mut v, t, "sign-in", "Sign in with", ["Password", "Command", "Vault"], match way { .Password => 0, .Command => 1, .Vault => 2 }, .SignIn)
+    if way == .Vault {
+        entry(mut v, t, "vault-path", "Secret path", "database/creds/shop", c.vault_path, .Fill, .VaultPath)
+        choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV"], match c.vault_secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 }, .VaultType)
+        v.row("vault", ui.Box { gap: 12.0 }) { mut v =>
+            entry(mut v, t, "vault-address", "Address", "https://vault.example.com:8200", c.vault_address, .Fill, .VaultAddress)
+            entry(mut v, t, "vault-namespace", "Namespace", "None", c.vault_namespace, fixed(130.0), .VaultNamespace)
+            entry(mut v, t, "vault-token-file", "Token file", "~/.vault-token", c.vault_token_file, fixed(170.0), .VaultTokenFile)
+        }
+        return
+    }
+    v.row("who", ui.Box { gap: 12.0 }) { mut v =>
+        entry(mut v, t, "user", "User", "", c.user, .Fill, .User)
+        // Where a command gives it, the command stands here, so nobody types a password that is never used.
+        if way == .Command { entry(mut v, t, "command", "Password from a command", "op read op://Work/shop/password", c.password_from, .Fill, .PasswordFrom) } else { entry(mut v, t, "password", "Password", if leads_away(s, f) { "Type it again" } else if f.saved is .Some(_) { "Unchanged" } else { "" }, dots(f.password), .Fill, .Password) }
+    }
+}
+
 /// What stands below the buttons, which is how a test went or who prepared this.
 priv fn form_words(s: State, f: Form) -> str {
     if f.said != "" { return if f.good || f.steps.len() == 0 || f.advice == "" { f.said.clone() } else { "${f.said}\n${f.advice}" } }
@@ -569,7 +627,10 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let tab_off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(11.0, 0.0) })
     let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
     let c: view bloodql.connection.Connection = f.c
-    let asked = if f.page == .Safety { std.num.max<f32>(std.num.min<f32>((if f.c.hides { 490.0 } else { 384.0 }) + (if f.c.assistant != .Nothing { 114.0 } else { 48.0 }), v.vp().h - 230.0), 268.0) } else if f.page == .Session && c.kind != .Sqlite { std.num.max<f32>(std.num.min<f32>(318.0, v.vp().h - 230.0), 268.0) } else if f.page == .Server && c.kind == .Sqlite && f.goes() == .Ssh { 372.0 } else { 268.0 }
+    // The server page grows with the Vault fields.
+    let login = f.page == .Server && c.kind != .Sqlite
+    let roomy = std.num.max<f32>(std.num.min<f32>(426.0, v.vp().h - 230.0), 268.0)
+    let asked = if login { if f.signs() == .Vault { roomy } else { std.num.min<f32>(326.0, roomy) } } else if f.page == .Safety { std.num.max<f32>(std.num.min<f32>((if f.c.hides { 490.0 } else { 384.0 }) + (if f.c.assistant != .Nothing { 114.0 } else { 48.0 }), v.vp().h - 230.0), 268.0) } else if f.page == .Session && c.kind != .Sqlite { std.num.max<f32>(std.num.min<f32>(318.0, v.vp().h - 230.0), 268.0) } else if f.page == .Server && c.kind == .Sqlite && f.goes() == .Ssh { 372.0 } else { 268.0 }
     // What a test says comes below the buttons, so nothing moves from under the pointer.
     let words = form_words(s, f)
     let lines = 0.0f32
@@ -623,11 +684,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                                 entry(mut v, t, "port", "Port", c.first_port(), c.port, fixed(110.0), .Port)
                                 entry(mut v, t, "database", "Database", bloodql.connection.first_database(c.kind), c.database, fixed(170.0), .Database)
                             }
-                            v.row("who", ui.Box { gap: 12.0 }) { mut v =>
-                                entry(mut v, t, "user", "User", "", c.user, .Fill, .User)
-                                // Where a command gives it, the command stands here, so nobody types a password that is never used.
-                                if c.password_from != "" { entry(mut v, t, "command", "Password from a command", "", c.password_from, .Fill, .PasswordFrom) } else { entry(mut v, t, "password", "Password", if leads_away(s, f) { "Type it again" } else if f.saved is .Some(_) { "Unchanged" } else { "" }, dots(f.password), .Fill, .Password) }
-                            }
+                            sign_in_fields(s, f, t, mut v)
                         }
                     } }
                     .Network => {
@@ -661,7 +718,6 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         }
                     }
                     .Session => v.scroll("session", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
-                        if c.kind != .Sqlite { entry(mut v, t, "password-from", "Password from a command", "op read op://Work/shop/password", c.password_from, .Fill, .PasswordFrom) }
                         entry(mut v, t, "begins", "Run after connecting", match c.kind { .Postgres => "set role analyst; set search_path = shop", .MySql => "set time_zone = '+00:00'", .ClickHouse => "set max_threads = 4", _ => "pragma cache_size = -64000" }, c.begins, .Fill, .Begins)
                         v.col("limits", ui.Box { h: .Hug }) { mut v =>
                             choice_row(mut v, t, "stop", "Stop reading after", ["Never", "10 s", "1 min", "5 min", "30 min"], which_of(STOPS, c.stop_after), .StopAfter)
@@ -773,6 +829,104 @@ test "FORM-01 a password shows as dots and still types, pastes and deletes" {
     assert unmask("abc", "") == ""
     assert unmask("abc", "whole new") == "whole new"
     assert unmask("abc", "•X••") == "aXbc"
+}
+
+priv struct Drawn { s: State, f: Form }
+
+priv fn drawn(d: Drawn, mut v: ui.View<Msg>) {
+    let t = bloodql.theme.dark()
+    form_sheet(d.s, d.f, t, mut v)
+}
+
+/// Which of the sign-in fields the form really draws, by drawing it without a window.
+priv fn on_screen(f: Form) -> str {
+    let d = Drawn { s: State { folder: "" }, f: f.clone() }
+    let shell = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 900.0, 900.0)
+    let _ = w.step_with(d, mut shell, ui.OutlineText {}, drawn)
+    let all = ui.key("place").child("form").child("fields").child("server").child("all")
+    let found: Vec<str> = []
+    for (row, one) in [("who", "user"), ("who", "password"), ("who", "command")] { if w.a11y.node(all.child(row).child(one).child("box").child("text")) is .Some(_) { found.push(one.clone()) } }
+    for one in ["vault-address", "vault-namespace", "vault-token-file"] { if w.a11y.node(all.child("vault").child(one).child("box").child("text")) is .Some(_) { found.push(one.clone()) } }
+    if w.a11y.node(all.child("vault-path").child("box").child("text")) is .Some(_) { found.push("vault-path") }
+    std.text.join(found, " ")
+}
+
+priv fn saved_as(c: bloodql.connection.Connection) -> Form {
+    let back = bloodql.connection.read_all(bloodql.connection.write_all([c.clone()])) catch { _ => { assert false; return Form { c: c.clone() } } }
+    let s = State { folder: "" }
+    s.connections = back
+    open_form(mut s, .Some(0))
+    let .Some(f) = s.form else { assert false; return Form { c: c.clone() } }
+    f.clone()
+}
+
+test "CONN-33 each way to sign in shows its own fields" {
+    let f = Form { c: bloodql.connection.Connection {} }
+    assert f.signs() == .Password && on_screen(f) == "user password"
+    choose(mut f, .SignIn, 1)
+    // It stays on Command while nothing is typed yet, and after everything is erased.
+    assert f.signs() == .Command && on_screen(f) == "user command"
+    fill(mut f, .PasswordFrom, "id")
+    fill(mut f, .PasswordFrom, "")
+    assert f.signs() == .Command
+    choose(mut f, .SignIn, 2)
+    assert f.signs() == .Vault && f.c.from_vault && on_screen(f) == "vault-address vault-namespace vault-token-file vault-path"
+    choose(mut f, .SignIn, 0)
+    assert f.signs() == .Password && !f.c.from_vault && on_screen(f) == "user password"
+}
+
+test "CONN-33 a saved connection opens on its way to sign in, with what was typed" {
+    let command = saved_as(bloodql.connection.Connection { id: "c", name: "Shop", password_from: "op read \"op://Work/shop\"" })
+    assert command.signs() == .Command && command.c.password_from == "op read \"op://Work/shop\"" && on_screen(command) == "user command"
+    let password = saved_as(bloodql.connection.Connection { id: "p", name: "Shop", user: "ana" })
+    assert password.signs() == .Password && password.c.user == "ana"
+    let vault = saved_as(bloodql.connection.Connection { id: "v", name: "Shop", from_vault: true, vault_path: "database/creds/shop", vault_secret: .Kv })
+    assert vault.signs() == .Vault && vault.c.vault_path == "database/creds/shop" && vault.c.vault_secret == .Kv
+}
+
+test "CONN-33 switching keeps what the other ways need, except the command" {
+    let f = Form { c: bloodql.connection.Connection {} }
+    fill(mut f, .User, "ana")
+    fill(mut f, .Password, "hush")
+    choose(mut f, .SignIn, 2)
+    fill(mut f, .VaultPath, " database/creds/shop ")
+    choose(mut f, .VaultType, 1)
+    fill(mut f, .VaultAddress, "https://vault.example.com:8200")
+    fill(mut f, .VaultNamespace, "team")
+    fill(mut f, .VaultTokenFile, "~/.vault-token")
+    // A password that is out of sight is neither sent nor kept.
+    assert f.typed_password() == ""
+    choose(mut f, .SignIn, 1)
+    fill(mut f, .PasswordFrom, "id")
+    assert f.typed_password() == "" && !f.c.from_vault
+    choose(mut f, .SignIn, 0)
+    assert f.c.password_from == "" && f.c.user == "ana" && f.typed_password() == "hush"
+    choose(mut f, .SignIn, 2)
+    assert f.c.vault_path == "database/creds/shop" && f.c.vault_secret == .StaticRole && f.c.vault_address == "https://vault.example.com:8200" && f.c.vault_namespace == "team" && f.c.vault_token_file == "~/.vault-token"
+}
+
+test "CONN-33 Vault is not saved without a secret path" {
+    let f = Form { c: bloodql.connection.Connection {} }
+    choose(mut f, .SignIn, 2)
+    fill(mut f, .VaultPath, "  ")
+    f.page = .Safety
+    assert !ready(mut f)
+    assert f.said == "Fill in the secret path, or choose Password." && !f.good && f.page == .Server
+    fill(mut f, .VaultPath, "database/creds/shop")
+    assert ready(mut f) && f.c.sign_in() == .Vault
+}
+
+test "CONN-33 a SQLite file has no way to sign in" {
+    let f = Form { c: bloodql.connection.from_file("/x.db") }
+    assert f.signs() == .Password && on_screen(f) == ""
+    // Vault chosen for a server, before SQLite was.
+    let g = Form { c: bloodql.connection.Connection {} }
+    choose(mut g, .SignIn, 2)
+    choose(mut g, .Kind, 3)
+    fill(mut g, .File, "/x.db")
+    assert g.signs() == .Password && on_screen(g) == ""
+    assert ready(mut g) && !g.c.from_vault && g.c.password_from == ""
 }
 
 test "FORM-02 choosing Production or a far server turns protection on" {
