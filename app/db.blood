@@ -17,9 +17,10 @@ extern service Engines {
     /// The two parts of `engines/vault.c` that need no server. What an answer of Vault means, and where it would be asked.
     fn vault_read(status: u32, secret: u32, body: [u8], user_key: [u8], password_key: [u8], mut out: [u8]) -> i64 = "bql_vault_read"
     fn vault_settle(address: [u8], space: [u8], token_file: [u8], agent: [u8], env_address: [u8], env_space: [u8], cacert: [u8], home: [u8], own_ca: [u8], mut out: [u8]) -> i64 = "bql_vault_settle"
-    /// The logins from Vault that are held, in `engines/lease.c`. Releasing ends a lease without waiting for it. `finish`
-    /// ends all of them, and waits for a few seconds at most.
-    fn vault_release(connection: [u8], window: u32, everyone: u32) = "bql_vault_release"
+    /// The logins from Vault that are held, in `engines/lease.c`. Each session has a share of one, and a lease ends shortly
+    /// after the last share is back. `vault_unkeep` says that somebody disconnected, so those of this connection end as soon
+    /// as no session has them. `finish` ends all of them, and waits for a few seconds at most.
+    fn vault_unkeep(connection: [u8]) = "bql_vault_unkeep"
     fn vault_complaint(mut out: [u8]) -> i64 = "bql_vault_complaint"
     /// Whether a text has the shape of a token of Vault, decided where the client of Vault is.
     fn vault_token(text: [u8]) -> u32 = "bql_vault_token_written"
@@ -284,6 +285,7 @@ pub fn told_outside(f: Failure) -> str {
         "vault-no-login" => "The secret in Vault holds no login for this connection. The person can check it in BloodQL."
         "vault-answer" => "The answer of Vault was not understood. Test connection in BloodQL says more."
         "vault-login-refused" => "The database refused the login that came from Vault. The person can check the Vault role."
+        "vault-login-ended" => "The database refused a login from Vault that had worked before. Connecting again asks Vault for a new one."
         _ => "Signing in with Vault did not work. Test connection in BloodQL says more."
     }
     // The one thing of the message that has to be passed on.

@@ -682,7 +682,17 @@ static void vault_run(Session *s, Request *q, Result *r) {
     VaultAsk ask = { .address = st->values[0], .namespace_ = st->values[1], .token_file = st->values[2], .path = st->sql, .kind = atoi(st->values[3]),
                      .cacert = st->values[4], .user_key = st->values[5], .password_key = st->values[6] };
     VaultLogin login;
-    if (st->params == 8 ? !vault_hold(s, st->values[7], &ask, s->window, &login, r) : !vault_login(s, &ask, &login, r)) return;
+    if (st->params == 8) {
+        // A session of this kind keeps its share until it is closed, as one of a database does.
+        uint64_t share;
+        bool reused;
+        if (!vault_hold(s, st->values[7], &ask, &login, &share, &reused, r)) return;
+        pthread_mutex_lock(&s->lock);
+        uint64_t before = s->share;
+        s->share = share;
+        pthread_mutex_unlock(&s->lock);
+        vault_give(before);
+    } else if (!vault_login(s, &ask, &login, r)) return;
     r->secret = true;
     static const char *const names[] = { "user", "password", "lease", "duration", "renewable" };
     result_columns(r, 5);

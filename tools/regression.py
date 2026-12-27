@@ -217,14 +217,17 @@ def database_checks():
             return path, run(sys.executable, "tools/vault_client.py")
         if path == "app/vault_lease_tests.blood":
             return path, run(sys.executable, "tools/vault_lease.py")
+        if path == "app/vault_share_tests.blood":
+            return path, run(sys.executable, "tools/vault_lease.py", "shares")
         if path == "app/vault_sign_in_tests.blood":
             return path, run(sys.executable, "tools/vault_sign_in.py")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
     # The first counts everything in a database where others make their own tables for a moment. The second drops and makes
     # again what others look at. Both run by themselves, after the rest.
-    # The third cuts off the lab's Vault for its last tests, which others sign in with.
-    alone = ["app/catalog_tests.blood", "app/objects_tests.blood", "app/vault_sign_in_tests.blood"]
+    # The third cuts off the lab's Vault for its last tests, which others sign in with. The fourth counts the users that
+    # Vault made.
+    alone = ["app/catalog_tests.blood", "app/objects_tests.blood", "app/vault_sign_in_tests.blood", "app/vault_share_tests.blood"]
     # The compiler also runs NAME_tests.blood with NAME.blood. Both at once would make the same databases twice.
     pairs = {}
     for path in files:

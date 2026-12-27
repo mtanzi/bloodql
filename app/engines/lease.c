@@ -15,6 +15,10 @@ enum { MOST_MARGIN = 60 };
 enum { MOST_QUIT = 4 };
 // What to do with a login that is held.
 enum { REUSE, RENEW, FETCH };
+// How long a login stays for the next session after the last one gave back its share, in milliseconds.
+enum { LINGER = 5000 };
+// The longest the keeper sleeps while something is held, in milliseconds. Its clock stands still while the computer does.
+enum { LONGEST_SLEEP = 5000 };
 
 typedef struct Held {
     struct Held *next;
@@ -23,13 +27,21 @@ typedef struct Held {
     int kind;
     // `user` is null until there is one.
     VaultLogin login;
-    // When the lease ends, and when the keeper may try again after Vault could not renew it.
-    int64_t until, retry;
-    // The windows that asked for it, one bit each.
-    uint64_t windows;
+    // When the lease ends, when the keeper may try again after Vault could not renew it, and when a login that no
+    // session has a share of is ended.
+    int64_t until, retry, idle;
+    // What a session knows its share by, and how many sessions have one.
+    uint64_t serial;
+    uint32_t shares;
+    // A session that asks may have it.
+    bool takeable;
+    // Another login took its place, or it was refused, so whoever has a share moves off it.
+    bool over;
+    // It ends as soon as no session has a share, without waiting for the next one.
+    bool unkept;
     // Somebody is asking Vault about it. Nobody else touches it until then.
     bool busy;
-    // It was let go while busy, so whoever is busy with it ends it.
+    // It was ended while busy, so whoever is busy with it ends the lease.
     bool gone;
 } Held;
 
@@ -40,6 +52,7 @@ static Held *held;
 // How many requests are under way for a lease, which quitting waits for.
 static int working, ending;
 static bool keeping, quitting, registered;
+static uint64_t serials;
 // Time that a test added to the clock.
 static int64_t ahead;
 // Why the last lease could not be ended, until a window has said it.
@@ -67,14 +80,30 @@ static int step(int64_t left, uint32_t duration, bool renewable) {
     return renewable ? RENEW : FETCH;
 }
 
-// Waits for `done`, for at most this long.
-static void wait_done(int milliseconds) {
-    struct timespec until;
-    clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += (long)milliseconds * 1000000;
-    until.tv_sec += until.tv_nsec / 1000000000;
-    until.tv_nsec %= 1000000000;
-    pthread_cond_timedwait(&done, &lock, &until);
+#ifndef __APPLE__
+// Its waits follow a clock that nobody can set back.
+__attribute__((constructor)) static void steady(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&done, &attr);
+    pthread_condattr_destroy(&attr);
+}
+#endif
+
+// Waits for `done`, for at most this long. With the lock held.
+static void wait_done(int64_t milliseconds) {
+    struct timespec t = { .tv_sec = milliseconds / 1000, .tv_nsec = (long)(milliseconds % 1000) * 1000000 };
+#ifdef __APPLE__
+    pthread_cond_timedwait_relative_np(&done, &lock, &t);
+#else
+    struct timespec from;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    t.tv_sec += from.tv_sec;
+    t.tv_nsec += from.tv_nsec;
+    if (t.tv_nsec >= 1000000000) { t.tv_sec++; t.tv_nsec -= 1000000000; }
+    pthread_cond_timedwait(&done, &lock, &t);
+#endif
 }
 
 static bool start(void *(*does)(void *), void *arg) {
@@ -174,12 +203,23 @@ static void unlink_held(Held *h) {
     for (Held **at = &held; *at; at = &(*at)->next) if (*at == h) { *at = h->next; return; }
 }
 
-// With the lock held. Nobody needs it any more.
+// With the lock held. Ends it whatever shares there are.
 static void let_go(Held *h) {
     unlink_held(h);
     if (h->busy) { h->gone = true; return; }
     end_lease(&h->where, h->login.lease, h->path);
     held_free(h);
+}
+
+// With the lock held. Ends a login that no session has a share of and that no other one will get.
+static void settle(Held *h) {
+    if (h->shares || h->busy) return;
+    if (!h->takeable || h->unkept) let_go(h);
+}
+
+static Held *by_serial(uint64_t serial) {
+    for (Held *h = held; h; h = h->next) if (h->serial == serial) return h;
+    return NULL;
 }
 
 // With the lock held and `h` busy. Lets go of the lock while Vault is asked. True when the lease has time again.
@@ -203,21 +243,41 @@ static bool extend(Held *h) {
     return false;
 }
 
-// Renews what nears its end while it is held, so that the user of a session that is open stays.
+static void sooner(int64_t *next, int64_t in) {
+    if (*next < 0 || in < *next) *next = in < 0 ? 0 : in;
+}
+
+// Renews what nears its end while a session has a share of it, so that the user of an open session stays, and ends what
+// has had no share for a while. It sleeps until the next of these is due, and for good while nothing is held.
 static void *keep_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&lock);
     for (;;) {
         Held *due = NULL;
-        for (Held *h = held, *next; h && !quitting; h = next) {
-            next = h->next;
+        int64_t next = -1;
+        for (Held *h = held, *then; h && !quitting; h = then) {
+            then = h->next;
             if (h->busy || !h->login.lease) continue;
             int64_t left = h->until - now();
             // Vault has removed the user itself.
             if (left <= 0) { unlink_held(h); held_free(h); continue; }
-            if (step(left, h->login.duration, h->login.renewable) == RENEW && now() >= h->retry) { due = h; break; }
+            sooner(&next, left);
+            if (!h->shares) {
+                if (now() >= h->idle) let_go(h);
+                else sooner(&next, h->idle - now());
+                continue;
+            }
+            int what = step(left, h->login.duration, h->login.renewable);
+            if (what == RENEW) {
+                if (now() >= h->retry) { due = h; break; }
+                sooner(&next, h->retry - now());
+            } else if (what == REUSE && h->login.renewable) sooner(&next, left - margin(h->login.duration));
         }
-        if (!due) { wait_done(500); continue; }
+        if (!due) {
+            if (next < 0) pthread_cond_wait(&done, &lock);
+            else wait_done(next < LONGEST_SLEEP ? next + 1 : LONGEST_SLEEP);
+            continue;
+        }
         due->busy = true;
         working++;
         extend(due);
@@ -226,7 +286,7 @@ static void *keep_main(void *arg) {
         if (due->gone) {
             end_lease(&due->where, due->login.lease, due->path);
             held_free(due);
-        }
+        } else settle(due);
         pthread_cond_broadcast(&done);
     }
     return NULL;
@@ -241,99 +301,182 @@ static bool same_source(const Held *h, const VaultWhere *w, const VaultAsk *ask)
         && !strcmp(h->where.namespace_, w->namespace_) && !strcmp(h->where.cacert, w->cacert) && !strcmp(h->where.token_file, w->token_file);
 }
 
-static Held *find_held(const char *connection) {
-    for (Held *h = held; h; h = h->next) if (!strcmp(h->connection, connection)) return h;
+// The newest login that a session with these settings may have. A connection whose settings changed gets another one,
+// and the sessions that still have the old settings keep theirs.
+static Held *find_held(const char *connection, const VaultWhere *w, const VaultAsk *ask) {
+    for (Held *h = held; h; h = h->next) if (h->takeable && !strcmp(h->connection, connection) && same_source(h, w, ask)) return h;
     return NULL;
 }
 
-bool vault_hold(Session *s, const char *connection, const VaultAsk *ask, uint32_t window, VaultLogin *login, Result *r) {
+static Held *make_held(const char *connection, const VaultWhere *where, const VaultAsk *ask) {
+    Held *h = calloc(1, sizeof *h);
+    if (!h) abort();
+    h->connection = copy_text(connection);
+    h->path = copy_text(ask->path);
+    h->where = where_copy(where);
+    h->kind = ask->kind;
+    h->serial = ++serials;
+    h->takeable = true;
+    h->next = held;
+    held = h;
+    return h;
+}
+
+static bool closed(Result *r) {
+    result_fail(r, BQL_CANCELLED, "The connection was closed while Vault was asked.");
+    return false;
+}
+
+bool vault_hold(Session *s, const char *connection, const VaultAsk *ask, VaultLogin *login, uint64_t *share, bool *reused, Result *r) {
     *login = (VaultLogin){ 0 };
+    *share = 0;
+    *reused = false;
     VaultWhere where;
     vault_place(ask, &where);
     pthread_mutex_lock(&lock);
     // Whatever way the app ends, the leases are ended first.
     if (!registered) { registered = true; atexit(vault_end_all); }
-    Held *h;
-    while ((h = find_held(connection)) && h->busy) wait_done(100);
-    // Somebody left before this began. Whoever closes the session first and lets go after that leaves nothing behind.
-    if (vault_stopped(s)) {
-        pthread_mutex_unlock(&lock);
-        vault_place_free(&where);
-        result_fail(r, BQL_CANCELLED, "The connection was closed while Vault was asked.");
-        return false;
+    Held *h = NULL;
+    for (;;) {
+        // Somebody left before this began, or while it waited for its turn.
+        if (vault_stopped(s)) {
+            pthread_mutex_unlock(&lock);
+            vault_place_free(&where);
+            return closed(r);
+        }
+        h = find_held(connection, &where, ask);
+        // Only a login with a lease is shared, so only for one of those is it worth waiting for somebody else.
+        if (!h || !h->busy || (ask->kind != VAULT_DYNAMIC && !h->login.lease)) break;
+        wait_done(100);
     }
-    // The connection now says something else, so what was read for it before is of no use.
-    if (h && !same_source(h, &where, ask)) { let_go(h); h = NULL; }
-    if (!h) {
-        h = calloc(1, sizeof *h);
-        if (!h) abort();
-        h->connection = copy_text(connection);
-        h->path = copy_text(ask->path);
-        h->where = where_copy(&where);
-        h->kind = ask->kind;
-        h->next = held;
-        held = h;
-    }
-    vault_place_free(&where);
-    h->windows |= 1ull << (window % 64);
+    if (!h || h->busy) h = make_held(connection, &where, ask);
     h->busy = true;
     working++;
 
+    bool fetched = false;
+    VaultLogin fresh = { 0 };
+    int64_t asked = 0;
     int what = h->login.user ? step(h->until - now(), h->login.duration, h->login.renewable) : FETCH;
     if (what == RENEW && !extend(h)) what = FETCH;
     if (what == FETCH && !h->gone) {
-        VaultLogin fresh;
         pthread_mutex_unlock(&lock);
-        int64_t asked = now();
-        // What is held was checked above to be what `ask` names, and only `ask` has the keys of a KV secret.
-        bool got = vault_read_at(s, &h->where, ask, &fresh, r);
+        asked = now();
+        // What is held was chosen above to be what `ask` names, and only `ask` has the keys of a KV secret.
+        fetched = vault_read_at(s, &h->where, ask, &fresh, r);
         pthread_mutex_lock(&lock);
-        if (got) {
-            // The one it takes the place of is of no use to anybody after this.
-            if (h->login.lease && (!fresh.lease || strcmp(h->login.lease, fresh.lease))) end_lease(&h->where, h->login.lease, h->path);
-            vault_forget(&h->login);
-            h->login = fresh;
-            h->until = asked + (int64_t)fresh.duration * 1000;
-            h->retry = 0;
-        } else if (h->login.user && h->until > now()) {
+        if (!fetched && h->login.user && h->until > now()) {
             // The one that is held still works, so a Vault that is away for a moment stops nobody.
             free(r->error);
             free(r->code);
             r->error = r->code = NULL;
             r->status = BQL_OK;
-        } else {
-            vault_forget(&h->login);
         }
     }
-
     h->busy = false;
     working--;
-    bool gave = false;
+
     if (h->gone) {
-        // Somebody disconnected while Vault was asked.
+        // The app ended while Vault was asked.
         end_lease(&h->where, h->login.lease, h->path);
+        end_lease(&h->where, fresh.lease, h->path);
+        vault_forget(&fresh);
         held_free(h);
-        if (!r->error) result_fail(r, BQL_CANCELLED, "The connection was closed while Vault was asked.");
+        pthread_cond_broadcast(&done);
+        pthread_mutex_unlock(&lock);
+        vault_place_free(&where);
+        return r->error ? false : closed(r);
+    }
+    if (fetched) {
+        // The one it takes the place of stays until the last session has moved off it.
+        if (h->login.user) {
+            h->takeable = false;
+            h->over = true;
+            settle(h);
+            h = make_held(connection, &where, ask);
+        }
+        h->login = fresh;
+        h->until = asked + (int64_t)fresh.duration * 1000;
+    } else if (h->login.user && h->until <= now()) {
+        // It is over, so Vault has removed the user and there is nothing left to end.
+        vault_forget(&h->login);
+    }
+    vault_place_free(&where);
+
+    bool gave = false;
+    if (vault_stopped(s)) {
+        // Nobody will use a login that was read for a session that is closing.
+        if (fetched) h->unkept = true;
+        closed(r);
+    } else if (h->login.user) {
+        copy_login(login, &h->login);
+        *reused = !fetched;
+        gave = true;
+    }
+    if (!h->login.user || !h->login.lease) {
+        // Without a lease there is nothing to follow, and the next time reads what is in Vault then. Whoever still has a
+        // share of a login that is over finds it gone.
+        unlink_held(h);
+        held_free(h);
     } else {
-        if (h->login.user) { copy_login(login, &h->login); gave = true; }
-        // Without a lease there is nothing to follow, and the next time reads what is in Vault then.
-        if (!h->login.lease) { unlink_held(h); held_free(h); }
-        else if (!keeping) keeping = start(keep_main, NULL);
+        if (gave) {
+            h->shares++;
+            h->unkept = false;
+            *share = h->serial;
+        } else {
+            if (!h->shares) h->idle = now() + LINGER;
+            settle(h);
+        }
+        if (!keeping) keeping = start(keep_main, NULL);
     }
     pthread_cond_broadcast(&done);
     pthread_mutex_unlock(&lock);
     return gave;
 }
 
-// Lets go for this window, or for all of them. The lease ends when no window holds it, and nothing waits for that.
-void bql_vault_release(const uint8_t *connection, size_t len, uint32_t window, uint32_t everyone) {
+void vault_give(uint64_t share) {
+    if (!share) return;
+    pthread_mutex_lock(&lock);
+    Held *h = by_serial(share);
+    if (h && h->shares && !--h->shares) {
+        h->idle = now() + LINGER;
+        settle(h);
+    }
+    pthread_cond_broadcast(&done);
+    pthread_mutex_unlock(&lock);
+}
+
+bool vault_over(uint64_t share) {
+    if (!share) return false;
+    pthread_mutex_lock(&lock);
+    Held *h = by_serial(share);
+    bool over = !h || h->over || h->until <= now();
+    pthread_mutex_unlock(&lock);
+    return over;
+}
+
+void vault_refused(uint64_t share) {
+    pthread_mutex_lock(&lock);
+    Held *h = share ? by_serial(share) : NULL;
+    if (h) {
+        h->takeable = false;
+        h->over = true;
+        settle(h);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+// Somebody disconnected, so the logins of this connection do not wait for a next session. One that a session still has a
+// share of stays as it is.
+void bql_vault_unkeep(const uint8_t *connection, size_t len) {
     char *id = copy_bytes(connection, len);
     pthread_mutex_lock(&lock);
-    Held *h = find_held(id);
-    if (h) {
-        h->windows &= everyone ? 0 : ~(1ull << (window % 64));
-        if (!h->windows) let_go(h);
+    for (Held *h = held, *next; h; h = next) {
+        next = h->next;
+        if (strcmp(h->connection, id)) continue;
+        h->unkept = true;
+        settle(h);
     }
+    pthread_cond_broadcast(&done);
     pthread_mutex_unlock(&lock);
     free(id);
 }
@@ -350,6 +493,8 @@ void vault_end_all(void) {
         clock_gettime(CLOCK_MONOTONIC, &t);
     }
     quitting = false;
+    // The keeper looked away while this ran.
+    pthread_cond_broadcast(&done);
     pthread_mutex_unlock(&lock);
 }
 
@@ -371,8 +516,13 @@ int64_t bql_vault_complaint(uint8_t *out, size_t room) {
 int64_t bql_vault_left(const uint8_t *connection, size_t len) {
     char *id = copy_bytes(connection, len);
     pthread_mutex_lock(&lock);
-    Held *h = find_held(id);
-    int64_t left = h && h->login.user ? h->until - now() : -1;
+    int64_t left = -1;
+    for (Held *h = held; h; h = h->next) {
+        // One that ends with its last session is not kept for anybody.
+        if (!h->takeable || h->unkept || !h->login.user || strcmp(h->connection, id)) continue;
+        left = h->until - now();
+        break;
+    }
     pthread_mutex_unlock(&lock);
     free(id);
     return left;

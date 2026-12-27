@@ -151,6 +151,11 @@ struct Session {
     // password, and both are only ever in memory.
     VaultFrom *vault;
     char *user;
+    // Its share of the held login, see `lease.h`, or 0, and whether that login was used before this time.
+    uint64_t share;
+    bool reused;
+    // A request is at work, which may still need the login after the session was closed.
+    bool needs_login;
     struct Request *start;
     bool starting;
     // How long reading may take, and after how many seconds without work the connection is closed. Zero is no limit.

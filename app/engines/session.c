@@ -522,27 +522,36 @@ void session_refused(const Session *s, Result *r) {
     if (n > 600) n = 600;
     while (n && strchr(" .", said[n - 1])) n--;
     char why[1200];
-    snprintf(why, sizeof why, "The database refused the login Vault gave. %c%.*s. Check that the database connection of the Vault role points at this server, and that its creation statements grant login and connect on this database.",
-             n ? toupper((unsigned char)*said) : ' ', n ? n - 1 : 0, n ? said + 1 : "");
+    // The role is only to blame for a login that never worked.
+    snprintf(why, sizeof why, "The database refused %s. %c%.*s. %s", s->reused ? "a login from Vault that was used before" : "the login Vault gave",
+             n ? toupper((unsigned char)*said) : ' ', n ? n - 1 : 0, n ? said + 1 : "",
+             s->reused ? "Connect again, which asks Vault for a new one."
+                       : "Check that the database connection of the Vault role points at this server, and that its creation statements grant login and connect on this database.");
     result_fail(r, r->status, why);
     free(r->code);
-    r->code = copy_text("vault-login-refused");
+    r->code = copy_text(s->reused ? "vault-login-ended" : "vault-login-refused");
 }
 
 // Every connection to the database asks again. A login that is held for a lease comes back at once, and after the
-// longest time of its role there is a new user.
+// longest time of its role there is a new user. The share of the login before is given back after the new one is taken.
 static bool vault_sign_in(Session *s, Result *r) {
     const VaultFrom *v = s->vault;
     VaultAsk ask = { .address = v->address, .namespace_ = v->namespace_, .token_file = v->token_file, .path = v->path, .kind = v->kind,
                      .cacert = v->cacert, .user_key = v->user_key, .password_key = v->password_key };
     VaultLogin login;
-    if (!vault_hold(s, v->connection, &ask, s->window, &login, r)) return false;
+    uint64_t share;
+    bool reused;
+    if (!vault_hold(s, v->connection, &ask, &login, &share, &reused, r)) return false;
     pthread_mutex_lock(&s->lock);
+    uint64_t before = s->share;
+    s->share = share;
+    s->reused = reused;
     secret_wipe(s->user);
     secret_wipe(s->password);
     s->user = login.user;
     s->password = login.password;
     pthread_mutex_unlock(&s->lock);
+    vault_give(before);
     login.user = login.password = NULL;
     vault_forget(&login);
     return true;
@@ -565,10 +574,18 @@ bool session_open(Session *s, Result *r) {
         if (s->engine->open(s, r)) break;
         explain_far_side(s, r);
         session_refused(s, r);
+        // A held login can have been taken back, by Vault starting again or by somebody there.
+        if (!again && s->vault && s->reused && r->code && !strcmp(r->code, "vault-login-ended")) {
+            vault_refused(s->share);
+            no_failure(r);
+            continue;
+        }
         // A password for a short time may have run out since the last session got it.
         if (again || !kept || !r->code || (strcmp(r->code, "28P01") && strcmp(r->code, "password"))) return false;
         no_failure(r);
     }
+    // From here on the login has worked.
+    s->reused = true;
     if (!s->start || s->starting) return true;
     s->starting = true;
     Result *own = must(calloc(1, sizeof *own));
@@ -656,6 +673,7 @@ static void *session_main(void *arg) {
         s->first = q->next;
         if (!s->first) s->last = NULL;
         s->busy = true;
+        s->needs_login = true;
         s->running = q->ticket;
         s->cancelled = s->overdue = false;
         s->until = 0;
@@ -670,6 +688,9 @@ static void *session_main(void *arg) {
             char *kept = keyring_read(s->secret);
             if (kept) { free(s->password); s->password = kept; }
         }
+        // A login that is over, or that another one took the place of, is left before the next request, but never in the
+        // middle of a transaction.
+        if (s->conn && !s->open && vault_over(s->share)) s->engine->close(s);
         bool rested = s->conn && !s->open && seconds_awake_or_not() - s->used >= 60 && (s->engine != &sqlite_engine || (s->ssh && *s->ssh));
         if ((!rested || still_there(s, r)) && (s->conn || session_open(s, r))) {
             // An empty request only connects, which is how a connection is tested.
@@ -713,11 +734,18 @@ static void *session_main(void *arg) {
         bool waited = s->engine->finishes || q->backup;
         free_request(q);
         r->window = s->window;
+        // Before the answer is there, so that whoever closes the session after it gives its share back at once.
+        pthread_mutex_lock(&s->lock);
+        s->needs_login = false;
+        pthread_mutex_unlock(&s->lock);
         if (closing) free_result(r); else deliver(r);
         if (waited) one_finished();
     }
+    uint64_t share = s->share;
+    s->share = 0;
     pthread_mutex_unlock(&s->lock);
     if (s->conn) s->engine->close(s);
+    vault_give(share);
     while (s->first) {
         Request *q = s->first;
         s->first = q->next;
@@ -1424,21 +1452,26 @@ void bql_close(uint64_t id) {
     if (!s) return;
     pthread_mutex_lock(&s->lock);
     s->closing = true;
+    // Without work that still needs the login, its share goes back here, so that it is back when this returns.
+    uint64_t share = 0;
+    if (!s->needs_login && !(s->engine->finishes && s->first)) { share = s->share; s->share = 0; }
     if (s->busy && !s->engine->finishes) start_cancel(s);
     pthread_cond_broadcast(&s->wake);
     pthread_mutex_unlock(&s->lock);
+    vault_give(share);
 }
 
 // Waits until everything is finished that must not be lost. A busy server can take many seconds to let go of a stopped
 // restore, whose half database is dropped after that.
 void bql_finish(void) {
-    vault_end_all();
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += 60;
     pthread_mutex_lock(&all);
     while (unfinished && pthread_cond_timedwait(&all_finished, &all, &until) == 0) {}
     pthread_mutex_unlock(&all);
+    // Only now, since a restore that stopped signs in once more to drop the database it half made.
+    vault_end_all();
 }
 
 // Blood holds results as plain numbers.

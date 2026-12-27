@@ -1,0 +1,330 @@
+/// Who owns a login from Vault. Each session has a share of it, and the database user goes when the last one is back.
+/// These need the lab and run through `tools/vault_lease.py`, which also serves the stand-ins. Nothing here prints a
+/// password.
+namespace bloodql
+
+priv const SHARE_VAULT: str = "http://127.0.0.1:56420"
+priv const SHARE_ROLE: str = "database/creds/shop-reader"
+/// Tickets far from those the window gives itself.
+priv const SHARE_TICKET: u64 = 700_000
+
+/// A connection to the lab's PostgreSQL 17, with a login that lasts a minute unless the path says otherwise. Every test
+/// has ids of its own, so none of them shares a login with another.
+priv fn share_shop(id: str, path: str, address: str, token_file: str) -> bloodql.connection.Connection {
+    bloodql.connection.Connection { id: id.clone(), name: id.clone(), host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, from_vault: true,
+                                    vault_path: path.clone(), vault_address: address.clone(), vault_token_file: token_file.clone() }
+}
+
+priv fn share_told(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var_non_empty(name) ?? ""
+    assert value != ""
+    value
+}
+
+/// The first value one statement gives, the code of the failure, what it says, and whether a transaction is open. With
+/// `hand` it belongs to a transaction that the person ends.
+priv fn share_in(session: u64, ticket: u64, hand: bool, sql: str) -> (str, str, str, bool) needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, ticket, if hand { .Hand } else { .Plain }, 1, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait_for(session, ticket, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    (bloodql.db.cell(r.handle, 0, 0) ?? "", r.failure.code.clone(), r.failure.message.clone(), r.open)
+}
+
+priv fn share_answer(session: u64, ticket: u64, sql: str) -> (str, str, str, bool) needs { bloodql.db.Engines, std.sys.Clock } { share_in(session, ticket, false, sql) }
+
+/// Who the database says a session is, after reading the shop.
+priv fn share_user(session: u64, ticket: u64) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
+    let (user, code, why, _open) = share_answer(session, ticket, "select current_user from orders limit 1")
+    if why != "" { std.sys.Stdio.eprintln("Expected a user, got $code $why") }
+    assert why == ""
+    user
+}
+
+/// One answer of the server, asked by its owner.
+priv fn share_owner(sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let s = bloodql.db.Engines.open(0, "postgres://postgres@127.0.0.1:56417/shop?sslmode=disable", "lab-only", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    let (value, _code, why, _open) = share_answer(s, 1, sql)
+    assert why == ""
+    value
+}
+
+priv fn share_exists(user: str) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    assert user != ""
+    let n = share_owner("select count(*) from pg_roles where rolname = '$user'")
+    assert n == "0" || n == "1"
+    n == "1"
+}
+
+/// Nothing waits for a lease to be ended, so a test does, for longer than a login stays for a next session.
+priv fn share_removed(user: str) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    for _ in 0..120 {
+        if !share_exists(user) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+@tag("lab")
+test "VAULT-57 two tabs share a login, and a new one leaves the old one to whoever still uses it" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio } {
+        // This stand-in passes on to the lab's Vault, but renews nothing.
+        let c = share_shop("two-tabs", SHARE_ROLE, share_told("BLOODQL_SHARE_UNRENEWED"), share_told("BLOODQL_LEASE_TOKEN"))
+        let idle = c.open("")
+        defer bloodql.db.Engines.close(idle)
+        let busy = c.open("")
+        defer bloodql.db.Engines.close(busy)
+        let old = share_user(idle, 1)
+        assert share_user(busy, 1) == old
+        let (_value, _code, why, open) = share_in(busy, 2, true, "begin")
+        assert why == "" && open
+
+        // Into the last of its minute, where a lease that cannot be renewed is read anew by the next one who asks.
+        bloodql.db.Engines.vault_later(50)
+        let third = c.open("")
+        defer bloodql.db.Engines.close(third)
+        let new = share_user(third, 1)
+        assert new != old
+        std.sys.Clock.sleep(std.time.millis(1_000))
+        // The old one is still there for the two that have it. A transaction goes on with it.
+        assert share_exists(old)
+        let (user, _code, still, _open) = share_in(busy, 3, true, "select current_user from orders limit 1")
+        assert still == "" && user == old
+        // Outside a transaction a session moves to the new one before its next request.
+        assert share_user(idle, 2) == new
+        assert share_exists(old)
+        let (_value, _code, done, _open) = share_in(busy, 4, true, "commit")
+        assert done == ""
+        assert share_user(busy, 5) == new
+        // The last one has moved off it.
+        assert share_removed(old)
+        assert share_exists(new)
+        bloodql.db.Engines.close(idle)
+        bloodql.db.Engines.close(busy)
+        bloodql.db.Engines.close(third)
+        assert share_removed(new)
+    }
+}
+
+@tag("lab")
+test "VAULT-58 a session that outlives its login signs in again" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio } {
+        // Six seconds, renewable up to sixteen.
+        let c = share_shop("outlives", "database/creds/shop-brief", SHARE_VAULT, share_told("BLOODQL_LEASE_TOKEN"))
+        let s = c.open("")
+        defer bloodql.db.Engines.close(s)
+        let first = share_user(s, 1)
+        std.sys.Clock.sleep(std.time.millis(18_000))
+        assert !share_exists(first)
+        let second = share_user(s, 2)
+        assert second != first && bloodql.db.signed_in(s) == second
+        bloodql.db.Engines.close(s)
+        assert share_removed(second)
+    }
+}
+
+@tag("lab")
+test "VAULT-59 ClickHouse signs in again as well, though it sends the login with every request" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio } {
+        // This stand-in gives leases of an hour, for one user of the lab's ClickHouse first and for another after it.
+        let c = share_shop("house", "database/creds/turns", share_told("BLOODQL_SHARE_TURNS"), share_told("BLOODQL_LEASE_TOKEN"))
+        c.kind = .ClickHouse
+        c.port = "56426"
+        let s = c.open("")
+        defer bloodql.db.Engines.close(s)
+        let (first, _code, why, _open) = share_answer(s, 1, "select currentUser()")
+        assert why == "" && first == "reader"
+        bloodql.db.Engines.vault_later(3_601)
+        let (second, _code, again, _open) = share_answer(s, 2, "select currentUser()")
+        assert again == "" && second == "default"
+    }
+}
+
+@tag("lab")
+test "VAULT-60 a held login that the database refuses is dropped and read anew" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio } {
+        let c = share_shop("refused-reuse", SHARE_ROLE, SHARE_VAULT, share_told("BLOODQL_LEASE_TOKEN"))
+        let one = c.open("")
+        defer bloodql.db.Engines.close(one)
+        let old = share_user(one, 1)
+        // Somebody takes the user away while the login is held, as a Vault that started again would.
+        let _ = share_owner("select 1 from (select pg_terminate_backend(pid) from pg_stat_activity where usename = '$old') x union all select 1 limit 1")
+        let gone = bloodql.db.Engines.open(0, "postgres://postgres@127.0.0.1:56417/shop?sslmode=disable", "lab-only", "", "", "")
+        defer bloodql.db.Engines.close(gone)
+        let (_value, _code, why, _open) = share_answer(gone, 1, "drop role \"$old\"")
+        assert why == ""
+
+        let two = c.open("")
+        defer bloodql.db.Engines.close(two)
+        let new = share_user(two, 1)
+        assert new != old
+        assert share_user(one, 2) == new
+        bloodql.db.Engines.close(one)
+        bloodql.db.Engines.close(two)
+        assert share_removed(new)
+    }
+}
+
+@tag("lab")
+test "VAULT-61 a second connection's login goes when the compare, copy or move that opened it is closed" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio, std.os.Libc, std.sys.Random.Fixed } {
+        let token = share_told("BLOODQL_LEASE_TOKEN")
+        let dir = std.os.temp_dir("/tmp", "bloodql-share")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let here = share_shop("here", SHARE_ROLE, SHARE_VAULT, token)
+        let there = share_shop("there", SHARE_ROLE, SHARE_VAULT, token)
+        bloodql.db.Engines.window(1)
+        let s = State { folder: dir.clone() }
+        s.connections = [here.clone(), there.clone()]
+        enter(mut s, here.clone(), "")
+        let own = share_user(s.session, SHARE_TICKET)
+
+        compare_with(mut s, there.clone())
+        let compared = share_user(s.against.away, SHARE_TICKET)
+        assert compared != own
+        close_compare(mut s)
+        assert share_removed(compared)
+
+        s.bring = .Some(Bring { path: "", copy: .Some(Copying { from: here.clone(), source: bloodql.intake.Table { name: "orders" }, to: there.clone() }) })
+        copy_to(mut s, 1)
+        let .Some(bring) = s.bring else { assert false; return }
+        let .Some(copy) = bring.copy else { assert false; return }
+        let copied = share_user(copy.session, SHARE_TICKET)
+        assert copied != own
+        hang_up_bring(mut s)
+        assert share_removed(copied)
+
+        s.trip = .Some(Trip { from: here.clone(), schema: "public", to: there.clone() })
+        trip_to(mut s, 1)
+        let .Some(trip) = s.trip else { assert false; return }
+        let moved = share_user(trip.away, SHARE_TICKET)
+        assert moved != own
+        hang_up_trip(mut s)
+        assert share_removed(moved)
+
+        // The open connection kept its own all along.
+        assert share_user(s.session, SHARE_TICKET + 1) == own
+        leave(mut s)
+        assert share_removed(own)
+    }
+}
+
+@tag("lab")
+test "VAULT-62 quitting waits for a restore before it ends the leases, so the half-made database is dropped" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-share")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let file = "$dir/half.sql"
+        std.sys.Fs.write("$file", std.bytes.of_str("select pg_sleep(3);\nselect pg_terminate_backend(pg_backend_pid());\n"))?
+        let c = share_shop("maker", "database/creds/shop-maker", SHARE_VAULT, share_told("BLOODQL_LEASE_TOKEN"))
+        let s = c.open("")
+        let user = share_user(s, 1)
+        let work = bloodql.backup.restore(bloodql.backup.Back { kind: .Postgres, path: file.clone(), inside: bloodql.backup.Inside { kind: "sql" }, database: "vault_share_half_test" })
+        assert bloodql.db.backup(s, 2, work)
+        let made = false
+        for _ in 0..100 {
+            made = share_owner("select count(*) from pg_database where datname = 'vault_share_half_test'") == "1"
+            if made { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert made
+        // Quitting while the restore is not over. Three seconds later its connection goes, and it fails.
+        bloodql.db.Engines.finish()
+        assert share_owner("select count(*) from pg_database where datname = 'vault_share_half_test'") == "0"
+        bloodql.db.Engines.close(s)
+        assert share_removed(user)
+    }
+}
+
+@tag("lab")
+test "VAULT-63 window 65 leaving a connection does not take the login of window 1" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-share")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = share_shop("many-windows", SHARE_ROLE, SHARE_VAULT, share_told("BLOODQL_LEASE_TOKEN"))
+        let first = State { folder: dir.clone(), place: 1 }
+        let far = State { folder: dir.clone(), place: 65 }
+        first.connections = [c.clone()]
+        far.connections = [c.clone()]
+        bloodql.db.Engines.window(1)
+        enter(mut first, c.clone(), "")
+        let user = share_user(first.session, SHARE_TICKET)
+        bloodql.db.Engines.window(65)
+        enter(mut far, c.clone(), "")
+        assert share_user(far.session, SHARE_TICKET) == user
+        leave(mut far)
+        std.sys.Clock.sleep(std.time.millis(1_000))
+        assert share_exists(user)
+        bloodql.db.Engines.window(1)
+        assert share_user(first.session, SHARE_TICKET + 1) == user
+        leave(mut first)
+        assert share_removed(user)
+    }
+}
+
+@tag("lab")
+test "VAULT-64 only a shared login is waited for, so two tabs ask for a static one side by side" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = share_told("BLOODQL_LEASE_TOKEN")
+        // This stand-in takes a second and a half for every answer.
+        let slow = share_told("BLOODQL_SHARE_SLOW_PLAIN")
+        let one = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+        defer bloodql.db.Engines.close(one)
+        let two = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+        defer bloodql.db.Engines.close(two)
+        let began = std.sys.Clock.now()
+        for s in [one, two] { assert bloodql.db.vault_login(s, 1, "side-by-side", "database/static-creds/fake", .StaticRole, slow, "", token) }
+        // Either answer can be first.
+        let came = 0u64
+        for _ in 0..300 {
+            if bloodql.db.take() is .Some(done) {
+                assert done.failure.code == ""
+                bloodql.db.Engines.free(done.handle)
+                came += 1
+                if came == 2 { break }
+                continue
+            }
+            bloodql.db.Engines.wait(200)
+        }
+        assert came == 2
+        assert std.sys.Clock.now() - began < 2_700_000_000
+    }
+}
+
+@tag("lab")
+test "VAULT-65 a login stays for the next session for a moment, and goes after the last one" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio } {
+        // As an agent asks, with a session for each question.
+        let c = share_shop("one-by-one", SHARE_ROLE, SHARE_VAULT, share_told("BLOODQL_LEASE_TOKEN"))
+        let one = c.open("")
+        let user = share_user(one, 1)
+        bloodql.db.Engines.close(one)
+        let two = c.open("")
+        assert share_user(two, 1) == user
+        bloodql.db.Engines.close(two)
+        assert share_exists(user)
+        assert share_removed(user)
+    }
+}
+
+@tag("lab")
+test "VAULT-66 a refused login that had worked before is not blamed on the role" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-share")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let file = "$dir/nothing.sql"
+        std.sys.Fs.write("$file", std.bytes.of_str("select 1;\n"))?
+        let c = share_shop("used-before", SHARE_ROLE, SHARE_VAULT, share_told("BLOODQL_LEASE_TOKEN"))
+        let s = c.open("")
+        let user = share_user(s, 1)
+        // A restore into a database that only its owner may connect to, which the script made.
+        let work = bloodql.backup.restore(bloodql.backup.Back { kind: .Postgres, path: file.clone(), inside: bloodql.backup.Inside { kind: "sql" }, database: "vault_share_shut_test", new: false })
+        assert bloodql.db.backup(s, 2, work)
+        let r = bloodql.db.wait_for(s, 2, 60_000)
+        defer bloodql.db.Engines.free(r.handle)
+        assert r.failure.code == "vault-login-ended"
+        assert std.text.contains(r.failure.message, "used before") && !std.text.contains(r.failure.message, "creation statements")
+        bloodql.db.Engines.close(s)
+        assert share_removed(user)
+    }
+}

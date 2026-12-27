@@ -252,6 +252,14 @@ fn shut_window(mut a: App, i: u64) needs { bloodql.db.Engines, std.sys.Clock, st
     let n = a.wins[i].place
     let s = a.wins.remove(i) catch { _ => return }
     leave(mut s)
+    // Sheets that were open over the window have sessions too, each with its share of a login from Vault.
+    hang_up_bring(mut s)
+    // A move that is under way goes on with the table it is at.
+    if s.trip is .Some(t) { if t.reading is .None { hang_up_trip(mut s) } }
+    hang_up_backup(mut s)
+    hang_up_gather(mut s)
+    sweep_end(mut s)
+    asker_halt(mut s, true)
     if s.renew.session != 0 { bloodql.db.Engines.close(s.renew.session) }
     bloodql.db.Engines.window_gone(n.to_u32())
     let front = s.front

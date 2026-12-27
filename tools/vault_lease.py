@@ -1,4 +1,5 @@
-"""Runs the tests of the logins from Vault that are held, and looks at what they leave behind.
+"""Runs the tests of the logins from Vault that are held, and looks at what they leave behind. With `shares` it runs
+the tests of who owns a held login instead.
 
 The stand-ins behave as no real Vault can be told to, and write down every request. Needs Docker. It starts the lab's
 Vault and its database if they are not up, and leaves them up.
@@ -20,6 +21,10 @@ import files
 import lab
 
 TESTS = "app/vault_lease_tests.blood"
+# Who owns a held login.
+SHARES = "app/vault_share_tests.blood"
+# Databases of the tests, the first of which only its owner may connect to.
+SHUT, HALF = "vault_share_shut_test", "vault_share_half_test"
 # What KV version 2 says beside the values.
 VERSION = {"version": 1, "created_time": "2026-01-01T00:00:00Z"}
 
@@ -37,10 +42,16 @@ class StandIn(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.seen.append(("GET", self.path, None))
+        time.sleep(self.server.delay)
         n = next(self.server.numbers)
         login = {"username": f"v-fake-{n}", "password": f"stand-in-password-{n}"}
         if self.path == "/v1/database/creds/fake":
             self.answer(200, {"lease_id": f"database/creds/fake/{n}", "lease_duration": 3600, "renewable": True, "data": login})
+        elif self.path == "/v1/database/creds/turns":
+            # Two users that the lab's ClickHouse has, one after the other.
+            user = "reader" if n == 1 else "default"
+            self.answer(200, {"lease_id": f"database/creds/turns/{n}", "lease_duration": 3600, "renewable": False,
+                              "data": {"username": user, "password": "lab-reader" if n == 1 else lab.PASSWORD}})
         elif self.path == "/v1/database/static-creds/fake":
             self.answer(200, {"lease_id": "", "lease_duration": 0, "renewable": False, "data": login})
         elif self.path == "/v1/secret/data/fake":
@@ -84,7 +95,7 @@ class Slow(http.server.BaseHTTPRequestHandler):
                 status, said = reply.status, reply.read()
         except urllib.error.HTTPError as error:
             status, said = error.code, error.read()
-        if self.command == "GET" and "/creds/" in self.path and status == 200:
+        if self.command == "GET" and "/creds/" in self.path and status == 200 and self.server.noted:
             with open(self.server.noted, "a") as f:
                 f.write(json.loads(said)["data"]["username"] + "\n")
             time.sleep(1.5)
@@ -99,10 +110,26 @@ class Slow(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Unrenewed(Slow):
+    """Passes on to the lab's Vault at once, and renews nothing."""
+
+    def do_GET(self):
+        self.pass_on()
+
+    def do_PUT(self):
+        if self.path != "/v1/sys/leases/renew":
+            return self.pass_on()
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(400)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
 @contextlib.contextmanager
-def serving(ends="yes", handler=StandIn):
+def serving(ends="yes", handler=StandIn, delay=0):
     server = Quiet(("127.0.0.1", 0), handler)
     server.seen, server.ends, server.numbers = [], ends, itertools.count(1)
+    server.delay, server.noted = delay, None
     server.address = f"http://127.0.0.1:{server.server_address[1]}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -114,16 +141,17 @@ def serving(ends="yes", handler=StandIn):
 
 
 def started():
-    """Starting a Vault that is up sets it up again, so that only happens when it lacks the short role or the last of
+    """Starting a Vault that is up sets it up again, so that only happens when it lacks one of the roles or the last of
     the secrets."""
-    if lab.running(lab.VAULT) and all(lab.vault_request("GET", path)[0] == 200 for path in ("database/roles/shop-brief", "kv1/shop-named")):
+    if lab.running(lab.VAULT) and all(lab.vault_request("GET", path)[0] == 200
+                                      for path in ("database/roles/shop-brief", "database/roles/shop-maker", "kv1/shop-named")):
         return
     subprocess.run([sys.executable, lab.__file__, "up", lab.VAULT], check=True, capture_output=True)
 
 
-def tests(environment, *arguments):
+def tests(environment, *arguments, path=TESTS):
     # What a test saw the last time says nothing about the lab now.
-    ran = subprocess.run(["sh", "-c", '. bin/env && exec blood test "$@" --timeout=120', "sh", TESTS, *arguments],
+    ran = subprocess.run(["sh", "-c", '. bin/env && exec blood test "$@" --timeout=120', "sh", path, *arguments],
                          cwd=lab.ROOT, env=environment, capture_output=True, text=True)
     print(ran.stdout, end="")
     print(ran.stderr, end="", file=sys.stderr)
@@ -133,6 +161,41 @@ def tests(environment, *arguments):
 def users(name):
     """How many users of this name the lab's PostgreSQL has."""
     return lab.psql(lab.VAULT_DATABASE, "-qAtc", f"select count(*) from pg_roles where rolname = '{name}'").stdout.strip()
+
+
+def databases(make):
+    """The databases of the tests are dropped, and the shut one is made again for a run."""
+    for name in (SHUT, HALF):
+        lab.psql(lab.VAULT_DATABASE, "-qc", f"drop database if exists {name} with (force)", check=make)
+    if make:
+        lab.psql(lab.VAULT_DATABASE, "-qc", f"create database {SHUT}")
+        lab.psql(lab.VAULT_DATABASE, "-qc", f"revoke connect on database {SHUT} from public")
+
+
+def made_users():
+    """How many users that Vault made the lab's PostgreSQL has now."""
+    return int(lab.psql(lab.VAULT_DATABASE, "-qAtc", "select count(*) from pg_roles where rolname like 'v-%'").stdout.strip())
+
+
+def shares():
+    """The tests of who owns a held login."""
+    started()
+    subprocess.run([sys.executable, lab.__file__, "up", "ch26"], check=True, capture_output=True)
+    before = made_users()
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as home, serving(handler=Unrenewed) as unrenewed, serving() as turns, serving(delay=1.5) as slow:
+        token = os.path.join(home, "token")
+        with open(token, "w") as f:
+            f.write(lab.VAULT_TOKEN)
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("VAULT_")}
+        environment.update({"BLOOD_NO_VERDICT_CACHE": "1", "BLOODQL_LEASE_TOKEN": token, "BLOODQL_SHARE_UNRENEWED": unrenewed.address,
+                            "BLOODQL_SHARE_TURNS": turns.address, "BLOODQL_SHARE_SLOW_PLAIN": slow.address})
+        databases(True)
+        try:
+            ran = tests(environment, *sys.argv[2:], path=SHARES)
+        finally:
+            databases(False)
+    files.check("VAULT-57", "The tests of the shares leave no more database users than there were", made_users() <= before, (before, made_users()))
+    return 1 if files.failed or ran.returncode else 0
 
 
 def inside(folder):
@@ -145,6 +208,8 @@ def inside(folder):
 
 
 def main():
+    if sys.argv[1:2] == ["shares"]:
+        return shares()
     started()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home, serving() as plain, serving() as refusing, \
             serving("no") as failing, serving("never") as stuck, serving(handler=Slow) as slow:

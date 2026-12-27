@@ -6,6 +6,8 @@ select format('create role %I %s', name, how)
 from (values ('shop_reading', 'nologin'), ('vault_admin', 'login createrole password ''lab-only'''),
              ('vault_static', 'login password ''lab-only'''), ('vault_kv', 'login password ''lab-only-kv''')) as wanted(name, how)
 where not exists (select 1 from pg_roles where rolname = name) \gexec
+-- So that it may make users who make databases, for the role shop-maker.
+alter role vault_admin createdb;
 grant usage on schema public to shop_reading;
 grant select on all tables in schema public to shop_reading;
 grant shop_reading to vault_admin with admin option;

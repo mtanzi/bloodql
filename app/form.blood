@@ -387,7 +387,7 @@ fn test_form(mut s: State) needs { bloodql.db.Engines } {
 fn tested(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock } {
     let papers = bloodql.db.papers(done.session)
     bloodql.db.Engines.close(done.session)
-    bloodql.db.Engines.vault_release(test_holder(s), s.place.to_u32(), 1)
+    bloodql.db.Engines.vault_unkeep(test_holder(s))
     let .Some(f) = s.form else { return }
     let g = f.clone()
     g.testing = 0
@@ -444,7 +444,7 @@ fn remember_password(mut s: State, id: str, password: str) {
 
 fn close_form(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     if s.form is .Some(f) {
-        if f.testing != 0 { bloodql.db.Engines.close(f.testing); bloodql.db.Engines.vault_release(test_holder(s), s.place.to_u32(), 1) }
+        if f.testing != 0 { bloodql.db.Engines.close(f.testing); bloodql.db.Engines.vault_unkeep(test_holder(s)) }
         if f.from is .Some(r) {
             bloodql.requests.answer(s.folder, r, false)
             for i in 0..s.asked.len() { if s.asked[i].id == r.id { let _ = s.asked.remove(i) catch { _ => break }; break } }

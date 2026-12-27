@@ -83,8 +83,10 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.sketch = []
     s.wants_map = 0
     close_compare(mut s)
-    // The database user that Vault made for this window goes when no other window uses it.
-    if was != "" { bloodql.db.Engines.vault_release(was, s.place.to_u32(), 0) }
+    // The session of the assistant is one more that has a share of a login from Vault, unless it is still looking.
+    if s.asker.data != 0 && s.asker.errand is .None { bloodql.db.Engines.close(s.asker.data); s.asker.data = 0 }
+    // The database user that Vault made goes as soon as no session has a share of it, without waiting for a next one.
+    if was != "" { bloodql.db.Engines.vault_unkeep(was) }
 }
 
 /// Opens a connection. Without a password, the one in the system keyring is used.
@@ -450,7 +452,7 @@ fn forget_connection(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.F
     let gone = s.connections[i].id.clone()
     for one in s.connections[i].values { if one.secret { forget_password("$gone/${one.name}") } }
     if s.current is .Some(now) { if now.id == gone { leave(mut s) } }
-    bloodql.db.Engines.vault_release(gone, s.place.to_u32(), 1)
+    bloodql.db.Engines.vault_unkeep(gone)
     let _ = s.connections.remove(i) catch { _ => return }
     let _ = bloodql.store.save(s.folder, s.connections)
     forget_password(gone)

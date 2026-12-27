@@ -296,7 +296,7 @@ def configure_vault():
     if "database/" not in vault_write("sys/mounts", method="GET")["data"]:
         vault_write("sys/mounts/database", {"type": "database"})
     vault_write("database/config/shop", {
-        "plugin_name": "postgresql-database-plugin", "allowed_roles": "shop-reader,shop-brief,shop-static",
+        "plugin_name": "postgresql-database-plugin", "allowed_roles": "shop-reader,shop-brief,shop-maker,shop-static",
         "connection_url": f"postgresql://{{{{username}}}}:{{{{password}}}}@{database}:5432/shop?sslmode=disable",
         "username": "vault_admin", "password": PASSWORD})
     vault_write("database/roles/shop-reader", {
@@ -308,6 +308,12 @@ def configure_vault():
         "db_name": "shop", "default_ttl": "6s", "max_ttl": "16s",
         "creation_statements": ["create role \"{{name}}\" login password '{{password}}' valid until '{{expiration}}' in role shop_reading"],
         "revocation_statements": ["drop role if exists \"{{name}}\""]})
+    # One that may make databases, for a restore. Vault takes over what a user owns before it drops them.
+    vault_write("database/roles/shop-maker", {
+        "db_name": "shop", "default_ttl": "1m", "max_ttl": "10m",
+        "creation_statements": ["create role \"{{name}}\" login createdb password '{{password}}' valid until '{{expiration}}' in role shop_reading",
+                                "grant \"{{name}}\" to vault_admin with inherit true, set true"],
+        "revocation_statements": ["reassign owned by \"{{name}}\" to vault_admin", "drop owned by \"{{name}}\"", "drop role if exists \"{{name}}\""]})
     # Made anew, so that Vault's password is the one in the database even after the database was made again.
     vault_write("database/static-roles/shop-static", method="DELETE")
     vault_write("database/static-roles/shop-static", {"db_name": "shop", "username": "vault_static", "rotation_period": "24h"})

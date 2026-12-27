@@ -1,16 +1,24 @@
-// The logins from Vault that are in use, at most one for each connection. They are only ever in memory. A login that
-// comes with a lease, as that of a dynamic role does, is renewed before its lease ends, and its lease is ended when nobody needs it any more, so that Vault
-// removes the database user. One without a lease, as of static roles and KV secrets, is read every time and never held.
+// The logins from Vault that are in use. They are only ever in memory. A login that comes with a lease, as that of a
+// dynamic role does, is shared by the sessions of its connection, each of which has a share of it. It is renewed before
+// its lease ends, and its lease is ended shortly after the last share was given back, so that Vault removes the database
+// user. One that another took the place of stays until the last session has moved off it. One without a lease, as of
+// static roles and KV secrets, is read every time and never held.
 //
-// Holding is by connection and by window. Every function may be called from any thread.
+// Every function may be called from any thread, but never with the lock of a session held.
 #pragma once
 #include "vault.h"
 
-// Gives the login of this connection, for the window that asks. The held one while it has time left, the same one after
-// renewing when it does not, and otherwise a new one. Waits for Vault, so never call it from the thread of a window.
-// `s` and `r` are as for `vault_login`. To leave no user behind when disconnecting, close that session first and let go
-// with `bql_vault_release` after it.
-bool vault_hold(Session *s, const char *connection, const VaultAsk *ask, uint32_t window, VaultLogin *login, Result *r);
+// Gives the login of this connection. The held one while it has time left, the same one after renewing when it does not,
+// and otherwise a new one. `share` is what the caller gives back with `vault_give`, or 0 when nothing is held, and
+// `reused` says that the login is not one that was read just now. Waits for Vault, so never call it from the thread of a
+// window. `s` and `r` are as for `vault_login`.
+bool vault_hold(Session *s, const char *connection, const VaultAsk *ask, VaultLogin *login, uint64_t *share, bool *reused, Result *r);
+// Gives a share back. Nothing for 0.
+void vault_give(uint64_t share);
+// Whether the login of this share is over or another one took its place, so that its session has to sign in again.
+bool vault_over(uint64_t share);
+// The database refused the login of this share, so nobody gets it any more.
+void vault_refused(uint64_t share);
 // For when the app ends. Ends every lease and waits for Vault for a few seconds at most. It also runs by itself when the
 // process exits, but not when another program takes its place.
 void vault_end_all(void);
