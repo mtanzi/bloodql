@@ -437,12 +437,12 @@ fn held_came(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.
     j.state = if done.status == .Ok { .Done } else { .Failed }
     if h.c.kind == .Sqlite && h.restore && !h.new { h.kept = done.command.clone() }
     let ok = done.status == .Ok
-    if !ok { j.note = done.failure.message.clone() }
+    if !ok { j.note = done.failure.message.clone(); j.outside = bloodql.db.told_outside(done.failure) }
     let here = connection_id(s) == h.c.id && s.session != 0
     let restored = h.restore
     j.back = .Some(move h)
     let title = job_title(j)
-    let words = job_words(j)
+    let words = told_words(j)
     s.jobs[i] = move j
     if done.micros > LONG_JOB { bloodql.db.Engines.told(title, words) }
     // The open database may be the one that changed.

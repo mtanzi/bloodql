@@ -327,3 +327,19 @@ test "VAULT-66 a refused login that had worked before is not blamed on the role"
         assert share_removed(user)
     }
 }
+
+@tag("lab")
+test "VAULT-90 a connection that was closed because nobody used it gives its share back" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio } {
+        let c = share_shop("idle", SHARE_ROLE, SHARE_VAULT, share_told("BLOODQL_LEASE_TOKEN"))
+        let s = c.open("")
+        defer bloodql.db.Engines.close(s)
+        // What "Disconnect when idle" sets, here after a second.
+        bloodql.db.Engines.limits(s, 0, 1)
+        let first = share_user(s, 1)
+        assert share_removed(first)
+        // The next request signs in again.
+        let second = share_user(s, 2)
+        assert second != first && share_exists(second)
+    }
+}

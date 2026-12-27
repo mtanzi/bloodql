@@ -24,6 +24,8 @@ pub struct Job {
     micros: u64 = 0
     /// Why it failed, or what is not quite as in the database.
     note: str = ""
+    /// What a notification says of a failure in place of `note`, which the card in the window keeps.
+    outside: str = ""
     /// Its card goes away by itself, and is already on its way.
     leaves: bool = false
     /// For a file that comes in, what is needed to do it again and to show the table.
@@ -83,7 +85,7 @@ fn job_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.E
             let j = s.jobs[i].clone()
             load_came(mut s, mut j, done)
             s.jobs[i] = move j
-            if done.micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), job_words(s.jobs[i])) }
+            if done.micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), told_words(s.jobs[i])) }
             return true
         }
         // What was stopped has nothing more to say.
@@ -97,8 +99,9 @@ fn job_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.E
         } else {
             s.jobs[i].state = .Failed
             s.jobs[i].note = done.failure.message.clone()
+            s.jobs[i].outside = bloodql.db.told_outside(done.failure)
         }
-        if done.micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), job_words(s.jobs[i])) }
+        if done.micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), told_words(s.jobs[i])) }
         return true
     }
     false
@@ -176,6 +179,9 @@ fn job_words(j: Job) -> str {
     "$rows, ${size_text(j.bytes)} in ${took_long(j.micros)}"
 }
 
+/// What a notification of the system says, which is seen outside the window.
+fn told_words(j: Job) -> str { if j.state == .Failed && j.outside != "" { j.outside.clone() } else { job_words(j) } }
+
 /// How far it is, from 0 to 1. A guess of the number of rows can be too low, so it never looks finished before it is.
 fn job_part(j: Job) -> Option<f32> {
     if j.back is .Some(h) { return held_part(j, h) }
@@ -250,4 +256,24 @@ test "JOB-01 a job says how far it is and never looks finished too early" {
     assert job_title(j) == "orders.csv" && job_words(j) == "1,500 rows, 3.4 MB in 2.3 s" && job_part(j) is .None
     assert took_long(61_000_000) == "1 min 1 s" && took_long(120_000_000) == "2 min" && took_long(42_900_000) == "42 s" && took_long(900) == "under 1 ms"
     assert size_text(999) == "999 B" && size_text(1_500_000_000) == "1.5 GB" && size_text(42_000_000) == "42 MB"
+}
+
+test "VAULT-91 a notification of a failed job says nothing of where Vault is, and the card says all of it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let why = "Could not reach Vault at vault.internal. Timed out."
+        let c = bloodql.connection.Connection { kind: .Postgres, name: "Shop", host: "localhost", database: "shop" }
+        let export = Job { id: 1, session: 0, ticket: 1, name: "orders", path: "/x/orders.csv", began: 0 }
+        let coming = Job { id: 2, session: 0, ticket: 2, name: "orders.csv", path: "/x/orders.csv", began: 0, load: .Some(Load { look: bloodql.intake.Look { how: bloodql.intake.How { path: "/x/orders.csv" } }, table: bloodql.intake.Table { name: "orders" }, c: c.clone() }) }
+        let backup = Job { id: 3, session: 0, ticket: 3, name: "shop", path: "/x/shop.dump", began: 0, back: .Some(Rescue { restore: false, c: c.clone(), database: "shop" }) }
+        let care = Job { id: 4, session: 0, ticket: 4, name: "Vacuum", path: "", began: 0, care: .Some(Caring { kind: .Postgres, care: bloodql.care.Care { key: "vacuum", name: "Vacuum", about: "", locks: "", sql: "" }, about: "" }) }
+        let s = State { folder: "" }
+        for j in [export, coming, backup, care] { s.jobs.push(j.clone()) }
+        for i in 0..4 {
+            let failure = bloodql.db.Failure { message: why.clone(), code: "vault-unreachable", hint: "", position: 0, statement: 0 }
+            assert job_came(mut s, bloodql.db.Outcome { session: 0, ticket: i + 1, status: .Lost, failure, columns: [], rows: 0, affected: 0, micros: 1, truncated: false, more: false, command: "", handle: 0 })
+            let j = s.jobs[i].clone()
+            assert job_words(j) == why
+            assert told_words(j) == "Vault could not be reached. Test connection in BloodQL says more."
+        }
+    }
 }

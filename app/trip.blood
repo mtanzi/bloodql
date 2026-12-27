@@ -257,7 +257,7 @@ fn trek_next(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Clock } {
     if t.failed.len() > 0 { s.jobs[i].note = "${how_many(t.failed.len(), "thing", "things")} could not be added. ${bloodql.grid.start(t.failed[0], 240)}" }
     let here = match s.current { .Some(now) => now.id == t.to.id, .None => false }
     s.jobs[i].trek = .Some(move t)
-    if s.jobs[i].micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), job_words(s.jobs[i])) }
+    if s.jobs[i].micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), told_words(s.jobs[i])) }
     if here { s.map.loaded = false; list_tables(mut s) }
 }
 

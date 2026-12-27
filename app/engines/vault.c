@@ -485,8 +485,8 @@ out:
 // Nobody waits for this answer any more. The lease it brought is given back before the login is forgotten.
 static void late(Job *j) {
     if (j->login.lease) {
-        if (!vault_revoke(&j->where, j->login.lease)) vault_lost(j->path, false);
-    } else if (j->makes_user && j->unsure && !j->told) vault_lost(j->path, true);
+        vault_unrevoked(&j->where, j->path, vault_revoke(&j->where, j->login.lease));
+    } else if (j->makes_user && j->unsure && !j->told) vault_lost(j->path);
     vault_late_end();
 }
 
@@ -678,7 +678,7 @@ int vault_renew(const VaultWhere *where, const char *lease, uint32_t increment, 
     return how;
 }
 
-bool vault_revoke(const VaultWhere *where, const char *lease) {
+int vault_revoke(const VaultWhere *where, const char *lease) {
     // Vault answers only once the user is gone, so a failure is known.
     char *send = about_lease(lease, ",\"sync\":true}");
     VaultLogin said;
@@ -686,7 +686,7 @@ bool vault_revoke(const VaultWhere *where, const char *lease) {
     int status = ask_vault(NULL, where, NULL, ASK_REVOKE, "sys/leases/revoke", send, &said, r);
     result_drop(r);
     secret_wipe(send);
-    return status == 204 || status == 200;
+    return status == 204 || status == 200 ? 1 : status >= 400 && status < 500 && status != 429 ? -1 : 0;
 }
 
 int vault_token_left(const VaultWhere *where, uint32_t *seconds) {

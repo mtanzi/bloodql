@@ -577,7 +577,7 @@ fn load_came(mut s: State, mut j: Job, done: bloodql.db.Outcome) needs { bloodql
     if done.rows > 0 { w.list = bloodql.db.Engines.copy(done.handle); w.rows = done.rows }
     j.rows = done.affected
     j.state = if done.status == .Ok { .Done } else { .Failed }
-    if done.status != .Ok { j.note = done.failure.message.clone() }
+    if done.status != .Ok { j.note = done.failure.message.clone(); j.outside = bloodql.db.told_outside(done.failure) }
     j.load = .Some(move w)
     if s.current is .Some(now) { if j.load is .Some(w) { if now.id == w.c.id && now.id != "" && s.session != 0 && (done.affected > 0 || w.look.how.is_sql()) {
         // The list has a new table or more rows, and an open table shows them.

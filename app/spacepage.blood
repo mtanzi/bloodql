@@ -140,10 +140,12 @@ fn cared(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.Engi
         s.jobs[i].state = .Failed
         // PostgreSQL leaves what was built so far, and only a drop takes it away.
         let left = w.kind == .Postgres && w.care.key == "reindex"
-        s.jobs[i].note = "${if done.status == .Stopped { "It was stopped." } else { done.failure.message.clone() }}${if left { " An index whose name ends with ccnew may be left, and can be deleted." } else { "" }}"
+        let after = if left { " An index whose name ends with ccnew may be left, and can be deleted." } else { "" }
+        s.jobs[i].note = "${if done.status == .Stopped { "It was stopped." } else { done.failure.message.clone() }}$after"
+        if done.status != .Stopped { s.jobs[i].outside = "${bloodql.db.told_outside(done.failure)}$after" }
     }
     s.jobs[i].care = .Some(move w)
-    if done.micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), job_words(s.jobs[i])) }
+    if done.micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), told_words(s.jobs[i])) }
     // The sizes are others now.
     if s.screen == .Server && s.server.page == .Space && s.session != 0 && s.server.ticket == 0 { ask_space(mut s) }
 }

@@ -56,8 +56,9 @@ bool vault_read_at(Session *s, const VaultWhere *where, const VaultAsk *ask, Vau
 // Asks for `increment` more seconds. 1 when the lease was extended, to `granted` seconds from now, which can be fewer.
 // 0 when Vault could not be asked, so a later try can work, and -1 when Vault will not.
 int vault_renew(const VaultWhere *where, const char *lease, uint32_t increment, uint32_t *granted, bool *renewable);
-// Ends the lease, which makes Vault remove the user. False when that is not known to have happened.
-bool vault_revoke(const VaultWhere *where, const char *lease);
+// Ends the lease, which makes Vault remove the user. 1 when it did, -1 when Vault will not, and 0 when that is not
+// known to have happened.
+int vault_revoke(const VaultWhere *where, const char *lease);
 // How many seconds the token still has, where 0 is for good. The token is not renewed. 1 when Vault said, -1 when it will
 // not, as with a policy that does not allow the question, and 0 when it could not be asked.
 int vault_token_left(const VaultWhere *where, uint32_t *seconds);

@@ -464,7 +464,7 @@ static void say_limit(const Session *s, Result *r) {
 }
 
 // Waits for work, with the lock held. A connection that nobody has used for long is closed meanwhile, and the next
-// request opens it again. One with an open transaction stays.
+// request opens it again. One with an open transaction stays. Its share of a login from Vault goes back with it.
 static void wait_for_work(Session *s) {
     while (!s->first && !s->closing) {
         // ClickHouse forgets after an hour what was set in a session, so it begins again before that.
@@ -478,6 +478,13 @@ static void wait_for_work(Session *s) {
         if (s->first || s->closing) return;
         pthread_mutex_unlock(&s->lock);
         s->engine->close(s);
+        pthread_mutex_lock(&s->lock);
+        // Only for what the person set. ClickHouse also begins again by itself, and keeps its login then.
+        if (rest != s->rest) continue;
+        uint64_t share = s->share;
+        s->share = 0;
+        pthread_mutex_unlock(&s->lock);
+        vault_give(share);
         pthread_mutex_lock(&s->lock);
     }
 }

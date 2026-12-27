@@ -32,6 +32,7 @@ void vault_end_lease(const VaultWhere *where, const char *lease, const char *pat
 // that is being ended.
 void vault_late_begin(void);
 void vault_late_end(void);
-// Keeps to say that a user of this secret may remain, because Vault did not take its lease back, or with `unknown`
-// because the answer with the lease never came.
-void vault_lost(const char *path, bool unknown);
+// Keeps to say that a user of this secret may remain, because the answer with its lease never came.
+void vault_lost(const char *path);
+// What `vault_revoke` answered for a lease of this secret. Keeps to say what did not end, and a refusal once per token.
+void vault_unrevoked(const VaultWhere *where, const char *path, int how);
