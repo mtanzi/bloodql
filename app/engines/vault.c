@@ -14,7 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +28,8 @@ enum { MOST_ANSWER = 64 * 1024, MOST_TOKEN = 8 * 1024, MOST_VALUE = 4 * 1024 };
 // Every read from the server has its own limit of ten seconds. This one is for all of it, so a server that says a little
 // now and then cannot hold anything up.
 enum { MOST_SECONDS = 20 };
+// The thread that asks goes on after that, to give back a lease that comes late, but not for longer than this.
+enum { MOST_THREAD = 30 };
 
 static void wipe(void *p, size_t n) {
     for (volatile char *c = p; n--; c++) *c = 0;
@@ -91,14 +97,19 @@ void vault_place_free(VaultWhere *w) {
     *w = (VaultWhere){ 0 };
 }
 
-// In `bloodql mcp` the environment is that of the agent program, so it does not say where the token goes. Set once, before
-// anything asks Vault.
+// In `bloodql mcp` the environment is that of the agent program, so it does not say where the token goes, in which
+// namespace, or whose certificate to trust. Set once, before anything asks Vault. `SSL_CERT_FILE` and `SSL_CERT_DIR` of
+// OpenSSL still say what the system trusts, so that environment has to be trusted all the same.
 static bool address_is_written;
 
 void bql_vault_address_written(void) { address_is_written = true; }
 
 // A dump of this process would hold the token and the logins, so none is written once Vault is in use.
 static void no_core_dumps(void) {
+    // Linux hands a dump to a crash handler through a pipe whatever the limit says, unless the process is not dumpable.
+#ifdef PR_SET_DUMPABLE
+    prctl(PR_SET_DUMPABLE, 0);
+#endif
     struct rlimit limit;
     if (getrlimit(RLIMIT_CORE, &limit) != 0 || !limit.rlim_cur) return;
     limit.rlim_cur = 0;
@@ -117,7 +128,7 @@ bool vault_ask_of(const Statement *settings, VaultAsk *ask) {
 void vault_place(const VaultAsk *ask, VaultWhere *where) {
     no_core_dumps();
     VaultEnv env = { address_is_written ? NULL : getenv("VAULT_AGENT_ADDR"), address_is_written ? NULL : getenv("VAULT_ADDR"),
-                     getenv("VAULT_NAMESPACE"), getenv("VAULT_CACERT"), getenv("HOME") };
+                     address_is_written ? NULL : getenv("VAULT_NAMESPACE"), address_is_written ? NULL : getenv("VAULT_CACERT"), getenv("HOME") };
     settle(ask, &env, where);
 }
 
@@ -375,6 +386,9 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t done;
     bool over, left;
+    // The socket while the thread talks, or -1, and whether it has finished talking.
+    int fd;
+    bool talked;
     char *url, *ca, *path, *headers, *body, *user_key, *password_key;
     bool own_ca;
     // Its path points into `url`.
@@ -419,7 +433,15 @@ static void talk(Job *j) {
     const char *host = j->at.host;
     // Without encryption nothing tells who answers, and `localhost` also leads to `::1`, where another program may listen.
     const char *to = !j->at.tls && !strcmp(host, "localhost") ? "127.0.0.1" : host;
-    if (!web_reach_trusting(&web.wire, &own, to, j->at.port, j->at.tls, *j->ca ? j->ca : "system", why)) {
+    // The connection first, so that the handshake is under the deadline of the thread as well.
+    bool reached = web_reach_trusting(&web.wire, &own, to, j->at.port, false, *j->ca ? j->ca : "system", why);
+    if (reached) {
+        pthread_mutex_lock(&j->lock);
+        j->fd = web.wire.fd;
+        pthread_mutex_unlock(&j->lock);
+        if (j->at.tls && !wire_encrypt(&web.wire, &own, why)) reached = false;
+    }
+    if (!reached) {
         if (why->code && !strcmp(why->code, "certificate")) {
             snprintf(text, sizeof text, "The certificate of Vault at %.255s is not trusted or is for another name. %s, and check the address.", host,
                      j->own_ca ? "Check that the CA certificate of this connection is the one of its CA" : "Name the file of its CA under CA certificate or in VAULT_CACERT");
@@ -431,7 +453,7 @@ static void talk(Job *j) {
             snprintf(text, sizeof text, "Could not reach Vault at %.255s. %.400s Check the address and that Vault runs.", host, why->error ? why->error : "");
             fail(j->said, "vault-unreachable", text);
         }
-        goto out;
+        goto close;
     }
     pthread_mutex_lock(&j->lock);
     j->sent = true;
@@ -472,9 +494,13 @@ static void talk(Job *j) {
         if (*missing) j->said->hint = copy_text(missing);
         wipe(body, MOST_ANSWER + 2);
     }
+close:
+    // Before the socket is closed, so that the deadline never cuts another one of the same number.
+    pthread_mutex_lock(&j->lock);
+    j->fd = -1;
+    pthread_mutex_unlock(&j->lock);
     wire_forget(&web.wire);
     wire_close(&web.wire);
-out:
     free(body);
     result_drop(why);
     free(own.target);
@@ -490,9 +516,29 @@ static void late(Job *j) {
     vault_late_end();
 }
 
+// A server that sends a little now and then ends no single read, so after a while the connection is cut.
+static void *deadline_main(void *arg) {
+    Job *j = arg;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += MOST_THREAD;
+    pthread_mutex_lock(&j->lock);
+    for (int why = 0; !j->talked && why != ETIMEDOUT; ) why = pthread_cond_timedwait(&j->done, &j->lock, &until);
+    if (!j->talked && j->fd >= 0) shutdown(j->fd, SHUT_RDWR);
+    pthread_mutex_unlock(&j->lock);
+    return NULL;
+}
+
 static void *job_main(void *arg) {
     Job *j = arg;
+    pthread_t deadline;
+    bool minded = pthread_create(&deadline, NULL, deadline_main, j) == 0;
     talk(j);
+    pthread_mutex_lock(&j->lock);
+    j->talked = true;
+    pthread_cond_broadcast(&j->done);
+    pthread_mutex_unlock(&j->lock);
+    if (minded) pthread_join(deadline, NULL);
     pthread_mutex_lock(&j->lock);
     j->over = true;
     bool left = j->left;
@@ -572,6 +618,7 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
     if (!j) abort();
     pthread_mutex_init(&j->lock, NULL);
     pthread_cond_init(&j->done, NULL);
+    j->fd = -1;
     j->said = result_new();
     j->kind = ask ? ask->kind : 0;
     j->user_key = copy_text(ask ? either(ask->user_key, "") : "");

@@ -16,6 +16,8 @@ typedef struct {
     Buf options;
     // The client key has a passphrase that the program has no way to take.
     bool locked;
+    // The password from Vault cannot be written where the program would read it.
+    bool unfit;
 } Reach;
 
 // Both are filled by the engine that holds the connection.

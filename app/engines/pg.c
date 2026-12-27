@@ -203,7 +203,8 @@ void pg_reach(Session *s, Reach *to) {
     for (PQconninfoOption *o = all; o && o->keyword; o++) {
         if (!o->envvar || !o->val || !*o->val) continue;
         // Others on this computer can read the environment of a program, so a password from Vault goes the other way.
-        if (s->vault && !strcmp(o->keyword, "password") && fits_a_service(o->val)) { given = o->val; continue; }
+        // One that the file cannot carry goes nowhere, and no backup is made with it.
+        if (s->vault && !strcmp(o->keyword, "password")) { if (fits_a_service(o->val)) given = o->val; else to->unfit = true; continue; }
         buf_say(&to->env, o->envvar);
         buf_add(&to->env, "=", 1);
         buf_add(&to->env, o->val, strlen(o->val) + 1);

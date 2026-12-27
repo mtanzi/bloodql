@@ -607,6 +607,36 @@ priv fn sign_dumped(c: bloodql.connection.Connection, password: str, dir: str, n
     (std.sys.Fs.read_text("$dir/env") catch { _ => "" }, std.sys.Fs.read_text("$dir/three") catch { _ => "" })
 }
 
+/// What a backup or a restore with the stand-in says, and whether the stand-in was run at all.
+priv fn sign_unfit(c: bloodql.connection.Connection, restore: bool, dir: str) -> (str, bool) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    std.sys.Fs.remove("$dir/env") catch { _ => () }
+    let s = c.open("")
+    defer bloodql.db.Engines.close(s)
+    let plan = bloodql.backup.Plan { kind: .Postgres, database: "shop", path: "$dir/unfit.dump", tools: dir.clone() }
+    let back = bloodql.backup.Back { kind: .Postgres, path: "$dir/unfit.dump", inside: bloodql.backup.Inside {}, database: "shop", tools: dir.clone() }
+    let work = if restore { bloodql.backup.restore(back) } else { bloodql.backup.save(plan) }
+    assert bloodql.db.backup(s, 1, work)
+    let r = bloodql.db.wait_for(s, 1, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    (r.failure.message.clone(), std.sys.Fs.exists("$dir/env") catch { _ => true })
+}
+
+@tag("lab")
+test "VAULT-92 a password that a service file cannot carry stops a backup and a restore" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-unfit")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        sign_fake_dump(dir)
+        for name in ["line", "blank", "long"] {
+            for restore in [false, true] {
+                let (why, ran) = sign_unfit(sign_shop("secret/data/unfit-$name", .Kv, sign_told("BLOODQL_SIGN_TOKEN")), restore, dir)
+                assert std.text.contains(why, "cannot be given to pg_dump or pg_restore") && !std.text.contains(why, "lab-unfit")
+                assert !ran
+            }
+        }
+    }
+}
+
 @tag("lab")
 test "VAULT-79 a password from Vault reaches pg_dump in a file, never in its environment" {
     provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {

@@ -125,6 +125,9 @@ bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
     return web_send(web, a, body ? "POST" : "GET", more, body);
 }
 
+// More header lines than any server has a use for, counted over every answer to one request.
+enum { MOST_HEADERS = 200 };
+
 bool web_send(Web *web, const Address *a, const char *method, const char *more, const char *body) {
     // All the room at once, so growing leaves no copy of a key behind.
     Buf b = { .cap = strlen(more) + (body ? strlen(body) : 0) + a->path_len + 1024 };
@@ -154,14 +157,15 @@ bool web_send(Web *web, const Address *a, const char *method, const char *more, 
     // The headers may hold a key, and the body the id of a lease.
     OPENSSL_cleanse(b.data, b.cap);
     free(b.data);
-    while (sent && web_line(&web->wire, line, sizeof line)) {
+    int lines = 0;
+    while (sent && lines++ < MOST_HEADERS && web_line(&web->wire, line, sizeof line)) {
         int code = 0;
         if (sscanf(line, "HTTP/%*d.%*d %d", &code) != 1) return false;
         web->pieces = web->sized = web->over = web->events = false;
         web->left = 0;
         web->wait = 0;
         bool whole = false;
-        while (web_line(&web->wire, line, sizeof line)) {
+        while (lines++ < MOST_HEADERS && web_line(&web->wire, line, sizeof line)) {
             if (!*line) { whole = true; break; }
             const char *is;
             if ((is = header(line, "Content-Length"))) { web->sized = true; web->left = strtoull(is, NULL, 10); }

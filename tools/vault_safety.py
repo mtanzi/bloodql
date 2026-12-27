@@ -4,6 +4,7 @@ The stand-ins behave as no real Vault can be told to, and write down every reque
 """
 import concurrent.futures
 import contextlib
+import fcntl
 import http.server
 import json
 import os
@@ -40,6 +41,26 @@ class StandIn(http.server.BaseHTTPRequestHandler):
             return
         self.server.seen.append(("GET", self.path, self.headers.get("X-Vault-Token")))
         self.server.hosts.append(self.headers.get("Host"))
+        self.server.spaces.append(self.headers.get("X-Vault-Namespace"))
+        if self.path.endswith("/endless"):
+            # Header lines as fast as they go, and never a last one.
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+            with contextlib.suppress(OSError):
+                while True:
+                    self.wfile.write(b"X-More: yes\r\n" * 100)
+            return
+        if self.path.endswith("/drip"):
+            # A header line every half second, so that no single read waits long. Writes down when the client hung up.
+            began = time.monotonic()
+            with contextlib.suppress(OSError):
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                while time.monotonic() - began < 45:
+                    time.sleep(0.5)
+                    self.wfile.write(b"X-More: yes\r\n")
+                    if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                        break
+            self.server.held.append(time.monotonic() - began)
+            return
         if self.path.endswith(("/ok", "/gated")):
             name = self.path.rsplit("/", 1)[1]
             self.answer(200, json.dumps({"lease_id": f"database/creds/{name}/1", "lease_duration": 3600, "renewable": True,
@@ -94,7 +115,7 @@ class Quiet6(Quiet):
 @contextlib.contextmanager
 def serving(kind=Quiet, host="127.0.0.1", port=0):
     server = kind((host, port), StandIn)
-    server.seen, server.hosts, server.waited = [], [], []
+    server.seen, server.hosts, server.waited, server.spaces, server.held = [], [], [], [], []
     server.port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -204,6 +225,62 @@ def shipped():
                 b"The question for Vault was not complete." not in program and b"Vault would not renew the login" in program)
 
 
+def environment(home, env, stand_in, save, address, token, program):
+    """What an agent program can set, which says neither the namespace nor whose certificate to trust."""
+    save(connection("spaced", "database/creds/shop", address, token))
+    more = {"VAULT_NAMESPACE": "team/elsewhere", "VAULT_CACERT": f"{home}/no-such-ca"}
+    stand_in.seen.clear()
+    stand_in.spaces.clear()
+    said = program("mcp", say=calls(("run_query", {"connection": "spaced", "sql": "select 1", "reason": "A check"})), **more)
+    files.check("VAULT-93", "The MCP server takes no namespace and no CA file of Vault from the environment",
+                [method for method, _, _ in stand_in.seen] == ["GET"] and stand_in.spaces == [None], (stand_in.seen, stand_in.spaces, said.stdout))
+    stand_in.seen.clear()
+    typed = program("query", "Who", "--on", "spaced", **more)
+    files.check("VAULT-93", "A command the person types still takes them from the environment",
+                not stand_in.seen and "VAULT_CACERT" in typed.stderr, (stand_in.seen, typed.stderr))
+
+
+def asked(home, env, save):
+    """What an agent asks a person to allow is in a file, which is only for its owner."""
+    save()
+    folder = f"{home}/config"
+    with open(f"{folder}/window", "a") as window:
+        fcntl.flock(window, fcntl.LOCK_SH)
+        run = subprocess.Popen([f"{lab.ROOT}/build/bloodql", "mcp"], env=env, text=True, stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=lambda: os.umask(0o022))
+        try:
+            run.stdin.write(calls(("add_connection", {"link": "postgres://ana@db.example.com/shop", "reason": "A check"})))
+            run.stdin.flush()
+            waiting = lambda: [one for one in os.listdir(f"{folder}/requests") if one.endswith(".toml")] if os.path.isdir(f"{folder}/requests") else []
+            gate.until(waiting, 20)
+            modes = [oct(os.stat(f"{folder}/requests/{one}").st_mode & 0o777) for one in waiting()]
+            files.check("VAULT-94", "A question of an agent is in a file only its owner may read", modes == ["0o600"], modes)
+        finally:
+            run.kill()
+            run.wait()
+
+
+def endless(home, env, stand_in, save, address, token, program):
+    """A Vault that never ends its headers holds no thread for good."""
+    save(connection("endless", "database/creds/endless", address, token))
+    began = time.monotonic()
+    said = program("query", "Who", "--on", "endless")
+    took = time.monotonic() - began
+    files.check("VAULT-95", "Headers without an end are given up on at once", said.returncode != 0 and took < 10, (took, said.stderr))
+    save(connection("drip", "database/creds/drip", address, token))
+    run = subprocess.Popen([f"{lab.ROOT}/build/bloodql", "mcp"], env=env, text=True, stdin=subprocess.PIPE,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        run.stdin.write(calls(("run_query", {"connection": "drip", "sql": "select 1", "reason": "A check"})))
+        run.stdin.flush()
+        # The program stays, so only the deadline of the thread closes the connection.
+        gate.until(lambda: stand_in.held, 40)
+        files.check("VAULT-95", "A Vault that sends a little now and then is hung up on", bool(stand_in.held) and stand_in.held[0] < 35, stand_in.held)
+    finally:
+        run.kill()
+        run.wait()
+
+
 def two_listeners():
     """A port that is free on both loopback addresses, with a listener on each."""
     for _ in range(20):
@@ -261,6 +338,9 @@ def main():
             files.check("VAULT-74", "A Vault at an IPv6 address is asked, with its address in brackets",
                         [sent for _, _, sent in six.seen] == [TOKEN] and six.hosts == [f"[::1]:{six.port}"], (six.seen, six.hosts))
 
+        environment(home, env, stand_in, save, address, token, program)
+        asked(home, env, save)
+        endless(home, env, stand_in, save, address, token, program)
         signals(home, env, stand_in, save, address, token)
         gated(home, env, stand_in, save, address, token)
         dumps(home, env, stand_in, save, address, token)

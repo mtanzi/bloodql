@@ -31,6 +31,11 @@ def started():
     # The lab's reader, written down as a secret. MySQL and ClickHouse have this user too.
     lab.vault_write("secret/data/reader", {"data": {"username": "reader", "password": "lab-reader"}})
     lab.vault_write("secret/data/nologin", {"data": {"user": "reader"}})
+    # Passwords that a service file cannot carry, each of a user of its own.
+    for name, password in (("line", "lab-unfit\nline"), ("blank", "lab-unfit "), ("long", "lab-unfit" + "x" * 900)):
+        lab.psql(lab.VAULT_DATABASE, "-qc", f"drop role if exists vault_unfit_{name}")
+        lab.psql(lab.VAULT_DATABASE, "-qc", f"create role vault_unfit_{name} login password '{password}'")
+        lab.vault_write(f"secret/data/unfit-{name}", {"data": {"username": f"vault_unfit_{name}", "password": password}})
     # Logins that the databases refuse.
     for name, user in (("wrong-password", "vault_kv"), ("no-such-user", "nobody_here"), ("reader-wrong", "reader")):
         lab.vault_write(f"secret/data/{name}", {"data": {"username": user, "password": "lab-not-its-password"}})

@@ -96,7 +96,7 @@ pub fn waiting(folder: str, now: i64) -> Vec<Request> needs { std.sys.Fs } {
 }
 
 pub fn answer(folder: str, r: Request, yes: bool) needs { std.sys.Fs } {
-    std.sys.Fs.write_atomic("$folder/requests/${r.id}.answer", if yes { "yes\n${r.whole()}" } else { "no" }) catch { _ => () }
+    let _ = bloodql.store.replace_private("$folder/requests/${r.id}.answer", if yes { "yes\n${r.whole()}" } else { "no" })
 }
 
 @derive(Copy, Eq, Show)
@@ -107,7 +107,7 @@ pub enum Answer { Yes, No, Nobody }
 pub fn ask(folder: str, r: Request, ms: u64) -> Answer needs { std.sys.Clock, std.sys.Fs, bloodql.db.Engines } {
     bloodql.store.make_folder("$folder/requests")
     let path = "$folder/requests/${r.id}"
-    std.sys.Fs.write_atomic("$path.toml", r.write()) catch { _ => return .Nobody }
+    if !bloodql.store.replace_private("$path.toml", r.write()) { return .Nobody }
     let out: Answer = .Nobody
     let until = std.sys.Clock.now() + ms * 1_000_000
     while std.sys.Clock.now() < until {
@@ -145,4 +145,15 @@ test "ASK-01 a request comes back the same, and only the very same text is a yes
         answer(dir, r, true)
         assert waiting(dir, 0).len() == 0
     } }
+}
+
+test "VAULT-94 an answer to an agent is in a file only its owner may read" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_answer")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        bloodql.store.make_folder("$dir/requests")
+        answer(dir, Request { id: "x", prepared: "sign_in = \"vault\"" }, true)
+        let st = std.sys.Fs.stat("$dir/requests/x.answer")?
+        assert st.mode % 512 == 384
+    }
 }

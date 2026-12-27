@@ -26,6 +26,6 @@ Every behaviour has a scenario in `tests/scenarios`, with the steps, what is exp
 ## Rules
 
 - `patches/` holds our changes to Blood's window toolkit and to the Postgres library. `bin/setup` applies them, so a change in `pkg/` or `app/vendor/` only counts once it is a patch.
-- Whatever a person can do or set in the app, an agent can do or set over MCP. See `docs/MCP.md`.
+- Whatever a person can do or set in the app, an agent can do or set over MCP, except the settings of Vault. See `docs/MCP.md`.
 - Passwords go to the system keyring and nowhere else, and never into a log or a message.
 - The app has to compile on a Mac and on Linux.
