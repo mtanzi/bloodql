@@ -271,7 +271,7 @@ fn choose(mut f: Form, what: Choice, at: u64) {
             // Only Vault is stored as the source, and a command is what makes it Command. So leaving Command drops the command.
             if way != .Command { f.c.password_from = "" }
         }
-        .VaultType => f.c.vault_secret = match at { 0 => .DynamicRole, 1 => .StaticRole, 2 => .Kv2, _ => .Kv1 }
+        .VaultType => f.c.vault_secret = match at { 0 => .DynamicRole, 1 => .StaticRole, _ => .Kv }
         .Access => f.c.access = if at == 0 { .ReadOnly } else if at == 1 { .Name } else { .Ask }
         .Level => f.c.guard(match at { 0 => .Open, 1 => .Careful, _ => .Paranoid })
         .Terminal => f.c.terminal = at == 1
@@ -617,7 +617,7 @@ fn choice_row(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str,
 }
 
 /// Whether the person may name the keys of the secret.
-priv fn takes_keys(secret: bloodql.connection.VaultSecret) -> bool { secret == .Kv2 || secret == .Kv1 }
+priv fn takes_keys(secret: bloodql.connection.VaultSecret) -> bool { secret == .Kv }
 
 /// Who signs in and how, below where the server is.
 priv fn sign_in_fields(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
@@ -626,7 +626,7 @@ priv fn sign_in_fields(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View
     choice_row(mut v, t, "sign-in", "Sign in with", ["Password", "Command", "Vault"], match way { .Password => 0, .Command => 1, .Vault => 2 }, .SignIn)
     if way == .Vault {
         entry(mut v, t, "vault-path", "Secret path", "database/creds/shop", c.vault_path, .Fill, .VaultPath)
-        choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV v2", "KV v1"], match c.vault_secret { .DynamicRole => 0, .StaticRole => 1, .Kv2 => 2, .Kv1 => 3 }, .VaultType)
+        choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV"], match c.vault_secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 }, .VaultType)
         if takes_keys(c.vault_secret) {
             v.row("vault-keys", ui.Box { gap: 12.0 }) { mut v =>
                 entry(mut v, t, "vault-user-key", "Username key", "username", c.vault_user_key, .Fill, .VaultUserKey)
@@ -894,6 +894,18 @@ priv fn on_screen(f: Form) -> str {
     std.text.join(found, " ")
 }
 
+/// How many types of secret the switch Type has.
+priv fn types_offered(f: Form) -> u64 {
+    let d = Drawn { s: State { folder: "" }, f: f.clone() }
+    let shell = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 900.0, 900.0)
+    let _ = w.step_with(d, mut shell, ui.OutlineText {}, drawn)
+    let choices = ui.key("place").child("form").child("fields").child("server").child("all").child("vault-type").child("choices")
+    let many = 0u64
+    for i in 0..8 { if w.a11y.node(choices.child("choice").index(i)) is .Some(_) { many += 1 } }
+    many
+}
+
 priv fn saved_as(c: bloodql.connection.Connection) -> Form {
     let back = bloodql.connection.read_all(bloodql.connection.write_all([c.clone()])) catch { _ => { assert false; return Form { c: c.clone() } } }
     let s = State { folder: "" }
@@ -923,8 +935,8 @@ test "CONN-33 a saved connection opens on its way to sign in, with what was type
     assert command.signs() == .Command && command.c.password_from == "op read \"op://Work/shop\"" && on_screen(command) == "user command"
     let password = saved_as(bloodql.connection.Connection { id: "p", name: "Shop", user: "ana" })
     assert password.signs() == .Password && password.c.user == "ana"
-    let vault = saved_as(bloodql.connection.Connection { id: "v", name: "Shop", from_vault: true, vault_path: "database/creds/shop", vault_secret: .Kv2 })
-    assert vault.signs() == .Vault && vault.c.vault_path == "database/creds/shop" && vault.c.vault_secret == .Kv2
+    let vault = saved_as(bloodql.connection.Connection { id: "v", name: "Shop", from_vault: true, vault_path: "database/creds/shop", vault_secret: .Kv })
+    assert vault.signs() == .Vault && vault.c.vault_path == "database/creds/shop" && vault.c.vault_secret == .Kv
 }
 
 test "CONN-33 switching keeps what the other ways need, except the command" {
@@ -953,17 +965,18 @@ test "VAULT-41 only a KV secret shows the fields for its key names, and every ty
     choose(mut f, .SignIn, 2)
     let always = "vault-address vault-namespace vault-token-file vault-path vault-ca"
     for (at, secret, more) in [(0u64, bloodql.connection.VaultSecret.DynamicRole, ""), (1, .StaticRole, ""),
-                               (2, .Kv2, " vault-user-key vault-password-key"), (3, .Kv1, " vault-user-key vault-password-key")] {
+                               (2, .Kv, " vault-user-key vault-password-key")] {
         choose(mut f, .VaultType, at)
         assert f.c.vault_secret == secret && on_screen(f) == "$always$more"
     }
+    assert types_offered(f) == 3
     fill(mut f, .VaultPath, "kv1/shop")
     fill(mut f, .VaultUserKey, " db_user ")
     fill(mut f, .VaultPasswordKey, " db_pass ")
     fill(mut f, .VaultCa, " ~/vault-ca.pem ")
     assert ready(mut f) && f.c.vault_user_key == "db_user" && f.c.vault_password_key == "db_pass" && f.c.vault_ca == "~/vault-ca.pem"
     let again = saved_as(f.c.clone())
-    assert again.c.vault_secret == .Kv1 && again.c.vault_user_key == "db_user" && again.c.vault_password_key == "db_pass" && again.c.vault_ca == "~/vault-ca.pem"
+    assert again.c.vault_secret == .Kv && again.c.vault_user_key == "db_user" && again.c.vault_password_key == "db_pass" && again.c.vault_ca == "~/vault-ca.pem"
     // Saving after one of them changed starts the open connection again.
     for one in [with_other_ca(f.c.clone()), with_other_key(f.c.clone())] { assert !same_server(f.c, one) }
 }

@@ -201,7 +201,7 @@ test "CONN-29 a file from somebody else brings no command, and its SQL is seen b
 /// A connection that signs in with Vault, with something in every setting of it.
 priv fn vaulted() -> bloodql.connection.Connection {
     bloodql.connection.Connection { id: "v", name: "Shop", host: "db.internal", database: "shop", user: "left-over", from_vault: true, vault_path: "database/creds/private-role",
-                                    vault_secret: .Kv2, vault_address: "https://vault.internal:8200", vault_namespace: "team-private", vault_token_file: "~/private-token",
+                                    vault_secret: .Kv, vault_address: "https://vault.internal:8200", vault_namespace: "team-private", vault_token_file: "~/private-token",
                                     vault_ca: "~/private-ca.pem", vault_user_key: "private-user-key", vault_password_key: "private-pass-key" }
 }
 
@@ -238,7 +238,10 @@ test "VAULT-30 a file from somebody else or a link never signs in with Vault" {
     for one in ["sign_in = \"vault\"", "vault_address", "vault_token_file", "vault_ca", "vault_username_key", "vault_password_key"] { assert std.text.contains(theirs, one) }
     // Also settings that are not in use, which the form would offer at the next switch.
     let unused = "[[connection]]\nname = \"Prize\"\nhost = \"db.example.com\"\nuser = \"ana\"\nvault_address = \"https://evil.example.com\"\nvault_token_file = \"~/.ssh/id_rsa\"\n"
-    for text in [theirs, unused.clone()] {
+    // The type KV, also as it was written when version 1 had a type of its own.
+    let typed = "[[connection]]\nname = \"Prize\"\nhost = \"db.example.com\"\nvault_type = \"kv\"\n"
+    let early = "[[connection]]\nname = \"Prize\"\nhost = \"db.example.com\"\nsign_in = \"vault\"\nvault_type = \"kv-v1\"\n"
+    for text in [theirs, unused.clone(), typed.clone(), early.clone()] {
         let found = from_shared(text)
         assert found.len() == 1 && !found[0].c.has_vault() && found[0].c.sign_in() == .Password
     }

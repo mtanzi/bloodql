@@ -152,7 +152,7 @@ pub fn Kind.name(k: Kind) -> str { match k { .Postgres => "PostgreSQL", .Sqlite 
 
 pub fn Kind.number(k: Kind) -> u32 { match k { .Postgres => 0, .Sqlite => 1, .Keyring => 2, .MySql => 3, .ClickHouse => 4, .Timer => 5, .Webhook => 6, .Mail => 7, .Door => 8, .Mind => 9, .Renew => 10, .Vault => 11 } }
 
-priv fn secret_number(secret: bloodql.connection.VaultSecret) -> u32 { match secret { .DynamicRole => 0, .StaticRole => 1, .Kv2 => 2, .Kv1 => 3 } }
+priv fn secret_number(secret: bloodql.connection.VaultSecret) -> u32 { match secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }
 
 /// What a connection may leave empty besides the address, the namespace and the token file. The CA file (`ca`) is then
 /// `VAULT_CACERT`, and the keys of a KV secret are `username` and `password`.

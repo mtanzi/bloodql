@@ -27,7 +27,8 @@ class StandIn(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         right = (self.path == "/v1/secret/data/shop" and self.headers["X-Vault-Token"] == TOKEN
                  and self.headers["X-Vault-Namespace"] == SPACE)
-        said = json.dumps({"data": {"data": {"username": "stand-in", "password": "stand-in-password"}}} if right
+        said = json.dumps({"data": {"data": {"username": "stand-in", "password": "stand-in-password"},
+                                    "metadata": {"version": 1, "created_time": "2026-01-01T00:00:00Z"}}} if right
                           else {"errors": ["permission denied"]}).encode()
         self.send_response(200 if right else 403)
         self.send_header("Content-Length", str(len(said)))

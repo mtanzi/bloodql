@@ -3,7 +3,7 @@
 #include "engine.h"
 
 // The kinds of secret, in the order of `VaultSecret` in `connection.blood`.
-enum { VAULT_DYNAMIC = 0, VAULT_STATIC = 1, VAULT_KV2 = 2, VAULT_KV1 = 3 };
+enum { VAULT_DYNAMIC = 0, VAULT_STATIC = 1, VAULT_KV = 2 };
 
 typedef struct {
     // What the connection says. An empty address, namespace or token file is filled in the way Vault's own tools do it.

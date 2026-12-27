@@ -8,7 +8,7 @@ struct Got { why: str = "", message: str = "", user: str = "", password: str = "
 priv fn ask(path: str, address: str, token_file: str) -> Got needs { bloodql.db.Engines, std.sys.Clock } {
     let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
     defer bloodql.db.Engines.close(s)
-    assert bloodql.db.vault_fetch(s, 1, path, .Kv2, address, "", token_file)
+    assert bloodql.db.vault_fetch(s, 1, path, .Kv, address, "", token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)
     defer bloodql.db.Engines.free(r.handle)
     Got { why: r.failure.code.clone(), message: r.failure.message.clone(), user: bloodql.db.cell(r.handle, 0, 0) ?? "", password: bloodql.db.cell(r.handle, 0, 1) ?? "" }
@@ -76,7 +76,7 @@ priv fn ask_trusting(address: str, token_file: str, ca: str) -> Got needs { bloo
     let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
     defer bloodql.db.Engines.close(s)
     // The front takes the namespace off, since the lab's Vault is not one with namespaces.
-    assert bloodql.db.vault_fetch_with(s, 1, "secret/data/shop", .Kv2, address, "", token_file, bloodql.db.VaultMore { ca: ca.clone() })
+    assert bloodql.db.vault_fetch_with(s, 1, "secret/data/shop", .Kv, address, "", token_file, bloodql.db.VaultMore { ca: ca.clone() })
     let r = bloodql.db.wait_for(s, 1, 60_000)
     defer bloodql.db.Engines.free(r.handle)
     Got { why: r.failure.code.clone(), message: r.failure.message.clone(), user: bloodql.db.cell(r.handle, 0, 0) ?? "", password: bloodql.db.cell(r.handle, 0, 1) ?? "" }

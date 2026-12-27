@@ -18,6 +18,8 @@ import files
 import lab
 
 TESTS = "app/vault_lease_tests.blood"
+# What KV version 2 says beside the values.
+VERSION = {"version": 1, "created_time": "2026-01-01T00:00:00Z"}
 
 
 class StandIn(http.server.BaseHTTPRequestHandler):
@@ -40,7 +42,7 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         elif self.path == "/v1/database/static-creds/fake":
             self.answer(200, {"lease_id": "", "lease_duration": 0, "renewable": False, "data": login})
         elif self.path == "/v1/secret/data/fake":
-            self.answer(200, {"lease_id": "", "lease_duration": 0, "renewable": False, "data": {"data": login}})
+            self.answer(200, {"lease_id": "", "lease_duration": 0, "renewable": False, "data": {"data": login, "metadata": VERSION}})
         else:
             self.answer(404, {"errors": []})
 

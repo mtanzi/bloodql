@@ -60,7 +60,7 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         if path == "secret/data/refused":
             self.server.passwords.add(REFUSED_PASSWORD)
             login = {"username": "reader", "password": REFUSED_PASSWORD}
-            self.answer(200, json.dumps({"data": {"data": login}}).encode())
+            self.answer(200, json.dumps({"data": {"data": login, "metadata": vault_lease.VERSION}}).encode())
             return
         headers = {name: value for name, value in self.headers.items() if name.lower().startswith(("x-vault-", "content-type"))}
         request = urllib.request.Request(lab.link(lab.VAULT) + self.path, method=self.command, data=sent, headers=headers)
@@ -118,7 +118,7 @@ def main():
         saved.append(connection("keyfile", "database/creds/shop-reader", "dynamic-role", vault.address, key))
         saved.append(connection("pasted", "database/creds/shop-reader", "dynamic-role", vault.address, PASTED))
         # A KV secret that lacks a key the connection names. No answer to an agent says the name.
-        saved.append(connection("unnamed", "kv1/shop", "kv-v1", vault.address, token).rstrip("\n")
+        saved.append(connection("unnamed", "kv1/shop", "kv", vault.address, token).rstrip("\n")
                      + '\nvault_username_key = "username"\nvault_password_key = "private-pass-key"\n\n')
         failing += [("keyfile",), ("pasted",), ("unnamed",)]
 

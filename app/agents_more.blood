@@ -562,7 +562,7 @@ test "VAULT-42 an agent reads neither the CA certificate nor the key names, also
     provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
         let dir = std.os.temp_dir("/tmp", "bloodql_agent")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
-        let c = bloodql.connection.Connection { id: "v", name: "Shop", host: "db", agents: .Ask, access: .Ask, from_vault: true, vault_path: "secret/data/shop", vault_secret: .Kv2,
+        let c = bloodql.connection.Connection { id: "v", name: "Shop", host: "db", agents: .Ask, access: .Ask, from_vault: true, vault_path: "secret/data/shop", vault_secret: .Kv,
                                                 vault_ca: "/home/ana/private-ca.pem", vault_user_key: "private-user-key", vault_password_key: "private-pass-key" }
         assert bloodql.store.save(dir, [c.clone()])
         let s = Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }

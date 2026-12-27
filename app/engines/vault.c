@@ -236,8 +236,6 @@ static void lease_of(const char *top, const char *end, VaultLogin *login) {
     login->renewable = false;
 }
 
-static bool is_kv(int kind) { return kind == VAULT_KV2 || kind == VAULT_KV1; }
-
 static bool is_token(const char *text) { return !strncmp(text, "hvs.", 4) || !strncmp(text, "hvb.", 4) || !strncmp(text, "hvr.", 4); }
 
 // Which keys of a KV secret did not give a login. Only their names are said, never a value. A token that was written
@@ -254,12 +252,22 @@ static void say_missing(char *out, size_t room, const char *user_key, bool no_us
     }
 }
 
+// Whether `data` is that of KV version 2, which puts the values in `data` and says beside them in `metadata` which
+// version of the secret they are and when it was made.
+static bool is_version_2(const char *data, const char *end) {
+    const char *values = member(data, end, "data"), *about = member(data, end, "metadata");
+    const char *version = member(about, end, "version"), *made = member(about, end, "created_time");
+    return values && values < end && *values == '{' && version && version < end && *version >= '0' && *version <= '9'
+           && made && made < end && *made == '"';
+}
+
 // What an answer with this status means. Null when it gave a login, and otherwise the name of the failure. `body` has a
 // zero byte after its end.
 //
 // The keys `username` and `password` are what Vault's database engine answers with, for dynamic and static roles. A KV
 // secret holds them under these names unless the connection names others. The values of a KV version 1 secret are in
 // `data`, as those of the database engine are, and those of version 2 are one level further down, in `data.data`.
+// `is_version_2` tells the two apart, so the connection does not have to.
 // `missing` gets the keys of a KV secret that gave no login.
 static const char *understand(int code, int kind, const char *body, size_t len, const char *user_key, const char *password_key,
                               VaultLogin *login, char *missing, size_t room) {
@@ -272,13 +280,10 @@ static const char *understand(int code, int kind, const char *body, size_t len, 
     if (code != 200 || !is_json(body, len)) return "vault-answer";
     const char *end = body + len, *data = member(body, end, "data");
     if (!data || *data != '{') return "vault-answer";
-    if (kind == VAULT_KV2) {
-        // A version that was deleted has `null` here, and so none of the keys.
-        data = member(data, end, "data");
-        if (!data) return "vault-answer";
-    }
-    if (!is_kv(kind) || !*user_key) user_key = "username";
-    if (!is_kv(kind) || !*password_key) password_key = "password";
+    bool kv = kind == VAULT_KV;
+    if (kv && is_version_2(data, end)) data = member(data, end, "data");
+    if (!kv || !*user_key) user_key = "username";
+    if (!kv || !*password_key) password_key = "password";
     const char *user = member(data, end, user_key), *password = member(data, end, password_key);
     login->user = text_at(user, end);
     login->password = text_at(password, end);
@@ -287,7 +292,7 @@ static const char *understand(int code, int kind, const char *body, size_t len, 
         if (kind == VAULT_DYNAMIC) lease_of(body, end, login);
         return NULL;
     }
-    if (is_kv(kind)) say_missing(missing, room, user_key, !login->user, user != NULL, password_key, !login->password, password != NULL);
+    if (kv) say_missing(missing, room, user_key, !login->user, user != NULL, password_key, !login->password, password != NULL);
     vault_forget(login);
     return "vault-no-login";
 }
@@ -386,7 +391,7 @@ static void talk(Job *j) {
         } else {
             name = web.code == 204 || web.code == 200 ? NULL : "vault-answer";
         }
-        if (name) explain(j->said, name, web.code, host, j->path, is_kv(j->kind) && (*j->user_key || *j->password_key));
+        if (name) explain(j->said, name, web.code, host, j->path, j->kind == VAULT_KV && (*j->user_key || *j->password_key));
         if (*missing) j->said->hint = copy_text(missing);
         wipe(body, MOST_ANSWER + 2);
     }

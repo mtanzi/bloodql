@@ -61,7 +61,7 @@ pub enum SignIn { Password, Command, Vault }
 
 /// The kind of secret that is read from Vault.
 @derive(Copy, Eq, Show)
-pub enum VaultSecret { DynamicRole, StaticRole, Kv2, Kv1 }
+pub enum VaultSecret { DynamicRole, StaticRole, Kv }
 
 @derive(Eq)
 pub struct Connection {
@@ -523,7 +523,7 @@ pub fn write_all(list: [Connection]) -> str {
         // The other two sources are not written, so that older files stay as they are.
         if c.from_vault { push_line(mut out, "sign_in", "vault") }
         push_line(mut out, "vault_path", c.vault_path)
-        if c.from_vault || c.vault_secret != .DynamicRole { push_line(mut out, "vault_type", match c.vault_secret { .DynamicRole => "dynamic-role", .StaticRole => "static-role", .Kv2 => "kv", .Kv1 => "kv-v1" }) }
+        if c.from_vault || c.vault_secret != .DynamicRole { push_line(mut out, "vault_type", match c.vault_secret { .DynamicRole => "dynamic-role", .StaticRole => "static-role", .Kv => "kv" }) }
         push_line(mut out, "vault_address", c.vault_address)
         push_line(mut out, "vault_namespace", c.vault_namespace)
         push_line(mut out, "vault_token_file", c.vault_token_file)
@@ -600,7 +600,8 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             // Anything but Vault is told by `password_from`, as in files from before there was a choice.
             from_vault: (item.get_str("sign_in") ?? "") == "vault"
             vault_path: item.get_str("vault_path") ?? ""
-            vault_secret: match item.get_str("vault_type") ?? "" { "static-role" => .StaticRole, "kv" => .Kv2, "kv-v1" => .Kv1, _ => .DynamicRole }
+            // `kv-v1` is from when KV version 1 was a type of its own.
+            vault_secret: match item.get_str("vault_type") ?? "" { "static-role" => .StaticRole, "kv" => .Kv, "kv-v1" => .Kv, _ => .DynamicRole }
             vault_address: item.get_str("vault_address") ?? ""
             vault_namespace: item.get_str("vault_namespace") ?? ""
             vault_token_file: item.get_str("vault_token_file") ?? ""
@@ -689,7 +690,7 @@ test "CONN-32 each sign-in source comes back the same" {
     let command = Connection { id: "c", name: "Shop", password_from: "op read \"op://Work/shop\"" }
     let vault = Connection { id: "v", name: "Shop", from_vault: true, vault_path: "database/creds/shop", vault_address: "https://vault.example.com:8200", vault_namespace: "team/shop", vault_token_file: "~/.vault-token" }
     assert password.sign_in() == .Password && command.sign_in() == .Command && vault.sign_in() == .Vault
-    for secret in [VaultSecret.DynamicRole, .StaticRole, .Kv2, .Kv1] {
+    for secret in [VaultSecret.DynamicRole, .StaticRole, .Kv] {
         let one = vault.clone()
         one.vault_secret = secret
         let back = read_all(write_all([password.clone(), command.clone(), one.clone()])) catch { _ => { assert false; return } }
@@ -698,19 +699,27 @@ test "CONN-32 each sign-in source comes back the same" {
     }
 }
 
-test "VAULT-40 a connection saved before KV version 1 loads as version 2 and is written as it was" {
+test "VAULT-40 a connection saved as KV loads and is written as it was" {
     let text = "[[connection]]\nname = \"a\"\nsign_in = \"vault\"\nvault_path = \"secret/data/shop\"\nvault_type = \"kv\"\n"
     let old = read_all(text) catch { _ => { assert false; return } }
-    assert old.len() == 1 && old[0].vault_secret == .Kv2 && old[0].vault_ca == "" && old[0].vault_user_key == "" && old[0].vault_password_key == ""
+    assert old.len() == 1 && old[0].vault_secret == .Kv && old[0].vault_ca == "" && old[0].vault_user_key == "" && old[0].vault_password_key == ""
     let written = write_all(old)
     assert std.text.contains(written, "vault_type = \"kv\"\n")
     for one in ["kv-v1", "vault_ca", "vault_username_key", "vault_password_key"] { assert !std.text.contains(written, one) }
 }
 
+test "VAULT-40 a connection saved as KV version 1 loads as KV and is written as KV" {
+    let text = "[[connection]]\nname = \"a\"\nsign_in = \"vault\"\nvault_path = \"kv1/shop\"\nvault_type = \"kv-v1\"\n"
+    let old = read_all(text) catch { _ => { assert false; return } }
+    assert old.len() == 1 && old[0].vault_secret == .Kv && old[0].vault_path == "kv1/shop"
+    let written = write_all(old)
+    assert std.text.contains(written, "vault_type = \"kv\"\n") && !std.text.contains(written, "kv-v1")
+}
+
 test "VAULT-40 the CA certificate and the key names come back as they were saved" {
-    let c = Connection { id: "v", name: "Shop", from_vault: true, vault_path: "kv1/shop", vault_secret: .Kv1, vault_ca: "~/vault-ca.pem", vault_user_key: "db_user", vault_password_key: "db_pass" }
+    let c = Connection { id: "v", name: "Shop", from_vault: true, vault_path: "kv1/shop", vault_secret: .Kv, vault_ca: "~/vault-ca.pem", vault_user_key: "db_user", vault_password_key: "db_pass" }
     let written = write_all([c.clone()])
-    for one in ["vault_type = \"kv-v1\"", "vault_ca", "vault_username_key", "vault_password_key"] { assert std.text.contains(written, one) }
+    for one in ["vault_type = \"kv\"", "vault_ca", "vault_username_key", "vault_password_key"] { assert std.text.contains(written, one) }
     let back = read_all(written) catch { _ => { assert false; return } }
     assert back.len() == 1 && back[0] == c && c.has_vault()
     let left = c.clone()

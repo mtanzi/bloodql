@@ -218,7 +218,7 @@ test "VAULT-24 a saved connection has no user, password or token, after connecti
 test "VAULT-26 a static role and a KV secret sign in with the user that Vault gives, on every engine" {
     provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
         let token = sign_told("BLOODQL_SIGN_TOKEN")
-        for (path, secret, user) in [("database/static-creds/shop-static", bloodql.connection.VaultSecret.StaticRole, "vault_static"), ("secret/data/shop", .Kv2, "vault_kv")] {
+        for (path, secret, user) in [("database/static-creds/shop-static", bloodql.connection.VaultSecret.StaticRole, "vault_static"), ("secret/data/shop", .Kv, "vault_kv")] {
             let c = sign_shop(path, secret, token.clone())
             let session = c.open("")
             defer bloodql.db.Engines.close(session)
@@ -227,7 +227,7 @@ test "VAULT-26 a static role and a KV secret sign in with the user that Vault gi
         // The script writes the login of the lab's reader as a secret. MySQL and ClickHouse have it too.
         for (kind, port, tls, sql, want) in [(bloodql.db.Kind.MySql, "56490", bloodql.connection.Tls.Required, "select current_user()", "reader@%"),
                                              (.ClickHouse, "56426", .Off, "select currentUser()", "reader")] {
-            let c = sign_shop("secret/data/reader", .Kv2, token.clone())
+            let c = sign_shop("secret/data/reader", .Kv, token.clone())
             c.kind = kind
             c.port = port.clone()
             c.tls = tls
@@ -290,9 +290,9 @@ test "VAULT-32 no message of the window has the token or a password" {
         bloodql.store.make_folder(folder)
         let said: Vec<str> = []
         for (path, secret, works) in [(SIGN_ROLE, bloodql.connection.VaultSecret.DynamicRole, true), ("database/static-creds/shop-static", .StaticRole, true),
-                                      ("secret/data/shop", .Kv2, true), ("database/creds/echo-200", .DynamicRole, false), ("database/creds/echo-307", .DynamicRole, false),
+                                      ("secret/data/shop", .Kv, true), ("database/creds/echo-200", .DynamicRole, false), ("database/creds/echo-307", .DynamicRole, false),
                                       ("database/creds/echo-400", .DynamicRole, false), ("database/creds/echo-403", .DynamicRole, false),
-                                      ("database/creds/echo-404", .DynamicRole, false), ("database/creds/echo-500", .DynamicRole, false), ("secret/data/refused", .Kv2, false)] {
+                                      ("database/creds/echo-404", .DynamicRole, false), ("database/creds/echo-500", .DynamicRole, false), ("secret/data/refused", .Kv, false)] {
             let c = sign_shop(path, secret, token.clone())
             c.vault_address = vault.clone()
             let s = State { folder: folder.clone(), saves: folder.clone() }
@@ -397,7 +397,7 @@ test "VAULT-34 a failure of Vault stops the test at the Vault step and Sign in i
             ("vault-token", SIGN_ROLE, .DynamicRole, SIGN_VAULT, sign_told("BLOODQL_SIGN_WRONG")),
             ("vault-token", SIGN_ROLE, .DynamicRole, SIGN_VAULT, sign_told("BLOODQL_SIGN_EXPIRED")),
             ("vault-denied", SIGN_ROLE, .DynamicRole, SIGN_VAULT, sign_told("BLOODQL_SIGN_LIMITED")),
-            ("vault-no-login", "secret/data/nologin", .Kv2, SIGN_VAULT, token.clone()),
+            ("vault-no-login", "secret/data/nologin", .Kv, SIGN_VAULT, token.clone()),
             // Answered with status 200 by something that is no secret.
             ("vault-answer", "sys/health", .DynamicRole, SIGN_VAULT, token.clone()),
         ]
@@ -446,20 +446,20 @@ test "VAULT-36 a test against a Vault that is cut off stops at the Vault step" {
 }
 
 /// A KV secret of the lab, with the names of its keys.
-priv fn sign_kv(path: str, secret: bloodql.connection.VaultSecret, user_key: str, password_key: str, token_file: str) -> bloodql.connection.Connection {
-    let c = sign_shop(path, secret, token_file)
+priv fn sign_kv(path: str, user_key: str, password_key: str, token_file: str) -> bloodql.connection.Connection {
+    let c = sign_shop(path, .Kv, token_file)
     c.vault_user_key = user_key.clone()
     c.vault_password_key = password_key.clone()
     c
 }
 
 @tag("lab")
-test "VAULT-43 KV version 1 and version 2 sign in, also under other key names" {
+test "VAULT-43 the type KV signs in with version 1 and version 2, also under other key names" {
     provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
         let token = sign_told("BLOODQL_SIGN_TOKEN")
-        for (path, secret, user_key, password_key) in [("kv1/shop", bloodql.connection.VaultSecret.Kv1, "", ""),
-                                                       ("secret/data/shop-named", .Kv2, "db_user", "db_pass"), ("kv1/shop-named", .Kv1, "db_user", "db_pass")] {
-            let c = sign_kv(path, secret, user_key, password_key, token)
+        for (path, user_key, password_key) in [("secret/data/shop", "", ""), ("kv1/shop", "", ""),
+                                               ("secret/data/shop-named", "db_user", "db_pass"), ("kv1/shop-named", "db_user", "db_pass")] {
+            let c = sign_kv(path, user_key, password_key, token)
             let session = c.open("")
             defer bloodql.db.Engines.close(session)
             assert "$path ${sign_user(session, 1)}" == "$path vault_kv"
@@ -474,8 +474,8 @@ test "VAULT-44 a test of a KV secret without a named key says which one, and tri
         let dir = std.os.temp_dir("/tmp", "bloodql-sign")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let token = sign_told("BLOODQL_SIGN_TOKEN")
-        for (path, secret) in [("secret/data/shop-named", bloodql.connection.VaultSecret.Kv2), ("kv1/shop-named", .Kv1)] {
-            let c = sign_kv(path, secret, "db_user", "nobody", token)
+        for path in ["secret/data/shop-named", "kv1/shop-named"] {
+            let c = sign_kv(path, "db_user", "nobody", token)
             let got = sign_tried(c, "", dir)
             sign_stopped_saying(got, "vault-no-login", "The key nobody was not found. ${vault_hint(c, "vault-no-login")}")
             for one in ["lab-only-kv", "vault_kv", token.clone()] { assert !std.text.contains(got.said, one) && !std.text.contains(got.advice, one) }
@@ -540,8 +540,8 @@ test "VAULT-48 a login from Vault that the database refuses is said as that, on 
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let token = sign_told("BLOODQL_SIGN_TOKEN")
         // A password that is not the user's, and a user that is not there.
-        sign_refused(sign_shop("secret/data/wrong-password", .Kv2, token.clone()), "Password authentication failed for user \"vault_kv\"", dir)
-        sign_refused(sign_shop("secret/data/no-such-user", .Kv2, token.clone()), "Password authentication failed for user \"nobody_here\"", dir)
+        sign_refused(sign_shop("secret/data/wrong-password", .Kv, token.clone()), "Password authentication failed for user \"vault_kv\"", dir)
+        sign_refused(sign_shop("secret/data/no-such-user", .Kv, token.clone()), "Password authentication failed for user \"nobody_here\"", dir)
         // A user that Vault makes, which has no grant to connect to this database.
         let closed = sign_shop(SIGN_ROLE, .DynamicRole, token.clone())
         closed.database = "vault_refused_test"
@@ -550,7 +550,7 @@ test "VAULT-48 a login from Vault that the database refuses is said as that, on 
                                                     (.MySql, "56490", .Required, "mysql", "Access denied for user 'reader'"),
                                                     (.ClickHouse, "56426", .Off, "shop", "Authentication failed")] {
             // On MySQL the second has the right password and no grant on its database.
-            let c = sign_shop(if database == "mysql" { "secret/data/reader" } else { "secret/data/reader-wrong" }, .Kv2, token.clone())
+            let c = sign_shop(if database == "mysql" { "secret/data/reader" } else { "secret/data/reader-wrong" }, .Kv, token.clone())
             c.kind = kind
             c.port = port.clone()
             c.tls = tls

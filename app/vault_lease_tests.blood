@@ -111,7 +111,7 @@ test "VAULT-14 only the answer of a dynamic role has a lease" {
         }
         // Whatever Vault says beside them, a static role and a KV secret are never renewed or ended.
         assert lease_said(.StaticRole, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,$data}") == " 0 false"
-        assert lease_said(.Kv2, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,\"data\":{$data}}") == " 0 false"
+        assert lease_said(.Kv, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,\"data\":{$data}}") == " 0 false"
     }
 }
 
@@ -149,7 +149,7 @@ test "VAULT-16 a fresh login is reused, and static and KV logins are never held"
 
         // The stand-in writes down what it is asked. It must be nothing but these reads.
         let plain = lease_told("BLOODQL_LEASE_PLAIN")
-        for (path, secret) in [("database/static-creds/fake", bloodql.connection.VaultSecret.StaticRole), ("secret/data/fake", .Kv2)] {
+        for (path, secret) in [("database/static-creds/fake", bloodql.connection.VaultSecret.StaticRole), ("secret/data/fake", .Kv)] {
             let first = lease_take("plain", path, secret, plain, token)
             let second = lease_take("plain", path, secret, plain, token)
             assert first.why == "" && first.user != "" && first.lease == "" && first.seconds == "0" && first.renews == "false"
