@@ -185,6 +185,10 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
     w->ctx = SSL_CTX_new(TLS_client_method());
     if (!w->ctx) abort();
     SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION);
+    // What was deciphered does not stay behind in the buffers of the library.
+#ifdef SSL_OP_CLEANSE_PLAINTEXT
+    SSL_CTX_set_options(w->ctx, SSL_OP_CLEANSE_PLAINTEXT);
+#endif
     if (check) {
         SSL_CTX_set_verify(w->ctx, SSL_VERIFY_PEER, NULL);
         bool own = *ca && strcmp(ca, "system") != 0;

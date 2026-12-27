@@ -1,6 +1,7 @@
 // A small HTTP client. It never follows a redirect, since that could take what it sends somewhere nobody chose.
 #include "web.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <openssl/crypto.h>
 #include <stdio.h>
@@ -21,7 +22,13 @@ void web_push(Buf *b, const char *data, size_t len) {
 
 void web_say(Buf *b, const char *text) { web_push(b, text, strlen(text)); }
 
-bool web_here(const char *host) { return strcmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0; }
+bool web_here(const char *host) {
+    struct in_addr four;
+    struct in6_addr six;
+    if (strcmp(host, "localhost") == 0) return true;
+    if (inet_pton(AF_INET, host, &four) == 1) return ntohl(four.s_addr) >> 24 == 127;
+    return inet_pton(AF_INET6, host, &six) == 1 && IN6_IS_ADDR_LOOPBACK(&six);
+}
 
 bool web_near(const char *host) {
     if (web_here(host)) return true;
@@ -44,13 +51,17 @@ bool web_address(const char *url, Address *a) {
     if (!a->tls && strncmp(url, "http://", 7) != 0) return false;
     const char *from = url + (a->tls ? 8 : 7), *path = from + strcspn(from, "/?#");
     size_t n = (size_t)(path - from);
-    const char *colon = memchr(from, ':', n);
-    size_t name = colon ? (size_t)(colon - from) : n;
+    // An IPv6 address stands in brackets, since it has colons of its own.
+    bool six = n && *from == '[';
+    const char *close = six ? memchr(from, ']', n) : NULL;
+    if (six && (!close || (close + 1 < from + n && close[1] != ':'))) return false;
+    const char *colon = six ? (close + 1 < from + n ? close + 1 : NULL) : memchr(from, ':', n);
+    size_t name = six ? (size_t)(close - from) - 1 : colon ? (size_t)(colon - from) : n;
     snprintf(a->port, sizeof a->port, "%s", a->tls ? "443" : "80");
     if (name >= sizeof a->host) return false;
-    memcpy(a->host, from, name);
+    memcpy(a->host, from + six, name);
     if (colon) {
-        size_t digits = n - name - 1;
+        size_t digits = n - (size_t)(colon - from) - 1;
         if (digits == 0 || digits > 5 || strspn(colon + 1, "0123456789") < digits) return false;
         memcpy(a->port, colon + 1, digits);
         a->port[digits] = 0;
@@ -59,7 +70,8 @@ bool web_address(const char *url, Address *a) {
     for (const char *p = path; *p; p++) if ((unsigned char)*p <= ' ' || *p == 0x7f) return false;
     a->path = path;
     a->path_len = strcspn(path, "#");
-    return web_plain(a->host);
+    struct in6_addr is;
+    return six ? inet_pton(AF_INET6, a->host, &is) == 1 : web_plain(a->host);
 }
 
 bool web_line(Wire *w, char *out, size_t room) {
@@ -123,8 +135,11 @@ bool web_send(Web *web, const Address *a, const char *method, const char *more, 
     web_say(&b, " ");
     if (*a->path != '/') web_say(&b, "/");
     web_push(&b, a->path, a->path_len);
+    bool six = strchr(a->host, ':') != NULL;
     web_say(&b, " HTTP/1.1\r\nHost: ");
+    if (six) web_say(&b, "[");
     web_say(&b, a->host);
+    if (six) web_say(&b, "]");
     if (a->own_port) { web_say(&b, ":"); web_say(&b, a->port); }
     web_say(&b, "\r\nUser-Agent: BloodQL\r\nConnection: close\r\n");
     web_say(&b, more);

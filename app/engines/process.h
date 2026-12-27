@@ -38,3 +38,5 @@ Pipes start_pipes(const char *const *args);
 Pipes start_talk(const char *const *args, char *const *env, int *errors);
 // Closes its input and gives it a moment to finish what it is doing.
 void end_pipes(Pipes *p);
+// The same with a moment of this many seconds.
+void end_pipes_after(Pipes *p, int seconds);

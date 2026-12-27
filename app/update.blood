@@ -1694,7 +1694,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     if args.len() > 1 && args[0] == "mcp" && args[1] == "--http" { return provide { bloodql.db.Engines } { bloodql.agents.listen(bloodql.store.folder(early), args) } }
     if args.len() > 0 && args[0] == "mcp" {
         // The environment here is that of the agent program, so it does not say where the token of the person goes.
-        provide { bloodql.db.Engines, bloodql.picture.Pictures } { bloodql.db.Engines.vault_address_written(); bloodql.agents.serve(bloodql.store.folder(early), bloodql.store.downloads(bloodql.store.folder(early)), bloodql.store.home(), bloodql.timers.here(), args.len() > 1 && args[1] == "--gate") }
+        provide { bloodql.db.Engines, bloodql.picture.Pictures } { bloodql.db.Engines.vault_address_written(); bloodql.db.Engines.end_on_signal(); bloodql.agents.serve(bloodql.store.folder(early), bloodql.store.downloads(bloodql.store.folder(early)), bloodql.store.home(), bloodql.timers.here(), args.len() > 1 && args[1] == "--gate") }
         return 0
     }
     // Hands every schedule to the system again, for a new computer or after the app has moved.
@@ -1712,6 +1712,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     }
     // The system starts this for a schedule. It opens no window.
     if args.len() > 1 && args[0] == "run" {
+        provide { bloodql.db.Engines } { bloodql.db.Engines.end_on_signal() }
         let folder = bloodql.store.folder(early)
         let late = false
         if args.len() > 2 && args[2] == "--timer" {
@@ -1724,7 +1725,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         return if note.state == "failed" { 1 } else { 0 }
     }
     if args.len() > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(HELP_WORDS).view_of())).ok(); return 0 }
-    if args.len() > 0 && args[0] == "query" { return provide { bloodql.db.Engines } { print_query(bloodql.store.folder(early), args) } }
+    if args.len() > 0 && args[0] == "query" { return provide { bloodql.db.Engines } { bloodql.db.Engines.end_on_signal(); print_query(bloodql.store.folder(early), args) } }
     let round = std.os.macos()
     let words: Vec<str> = []
     let here = std.sys.Env.var_non_empty("PWD") ?? ""

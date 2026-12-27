@@ -58,7 +58,7 @@ static pthread_cond_t done = PTHREAD_COND_INITIALIZER;
 static Held *held;
 // How many requests are under way for a lease, which quitting waits for.
 static int working, ending;
-static bool keeping, quitting, registered;
+static bool keeping, quitting, registered, over_for_good;
 static uint64_t serials;
 // Time that a test added to the clock.
 static int64_t ahead;
@@ -408,7 +408,7 @@ bool vault_hold(Session *s, const char *connection, const VaultAsk *ask, VaultLo
     Held *h = NULL;
     for (;;) {
         // Somebody left before this began, or while it waited for its turn.
-        if (vault_stopped(s)) {
+        if (vault_stopped(s) || over_for_good) {
             pthread_mutex_unlock(&lock);
             vault_place_free(&where);
             return closed(r);
@@ -568,6 +568,13 @@ void vault_end_all(void) {
     // The keeper looked away while this ran.
     pthread_cond_broadcast(&done);
     pthread_mutex_unlock(&lock);
+}
+
+void vault_end_for_good(void) {
+    pthread_mutex_lock(&lock);
+    over_for_good = true;
+    pthread_mutex_unlock(&lock);
+    vault_end_all();
 }
 
 // What could not be ended, said once. Returns its length, and keeps it when there is no room.

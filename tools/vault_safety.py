@@ -7,6 +7,9 @@ import contextlib
 import http.server
 import json
 import os
+import resource
+import select
+import signal
 import socket
 import subprocess
 import sys
@@ -15,6 +18,7 @@ import threading
 import time
 
 import files
+import gate
 import lab
 
 TOKEN = "a-token-of-this-check"
@@ -31,8 +35,16 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path.endswith("/lookup-self"):
+            self.answer(403, b'{"errors":["permission denied"]}')
+            return
         self.server.seen.append(("GET", self.path, self.headers.get("X-Vault-Token")))
-        if self.path.endswith("/slow"):
+        self.server.hosts.append(self.headers.get("Host"))
+        if self.path.endswith(("/ok", "/gated")):
+            name = self.path.rsplit("/", 1)[1]
+            self.answer(200, json.dumps({"lease_id": f"database/creds/{name}/1", "lease_duration": 3600, "renewable": True,
+                                         "data": {"username": "v-held", "password": "stand-in-password"}}).encode())
+        elif self.path.endswith("/slow"):
             body = json.dumps({"lease_id": "database/creds/slow/1", "lease_duration": 3600, "renewable": True,
                                "data": {"username": "v-slow", "password": "stand-in-password"}}).encode()
             self.send_response(200)
@@ -55,6 +67,13 @@ class StandIn(http.server.BaseHTTPRequestHandler):
     def do_PUT(self):
         said = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append(("PUT", self.path, said))
+        if said.get("lease_id") == "database/creds/gated/1":
+            # Takes as long as removing a user can, and then looks whether anybody still waits to hear of it.
+            time.sleep(3)
+            gone = select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK)
+            self.server.waited.append(not gone)
+            if gone:
+                return
         self.answer(204)
 
     def log_message(self, *arguments):
@@ -75,7 +94,7 @@ class Quiet6(Quiet):
 @contextlib.contextmanager
 def serving(kind=Quiet, host="127.0.0.1", port=0):
     server = kind((host, port), StandIn)
-    server.seen = []
+    server.seen, server.hosts, server.waited = [], [], []
     server.port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -85,12 +104,96 @@ def serving(kind=Quiet, host="127.0.0.1", port=0):
         server.server_close()
 
 
-def connection(name, path, address, token_file):
-    """One whose database is never reached, since no login comes."""
+def connection(name, path, address, token_file, port=1, more=""):
+    """One whose database is never reached, since nothing answers there."""
     return (f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\n'
-            'agents = "read"\nterminal = true\nhost = "127.0.0.1"\nport = "1"\ndatabase = "shop"\nencryption = "off"\n'
+            f'agents = "read"\nterminal = true\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "shop"\nencryption = "off"\n{more}'
             f'sign_in = "vault"\nvault_path = "{path}"\nvault_token_file = "{token_file}"\n'
             + (f'vault_address = "{address}"\n' if address else "") + "\n")
+
+
+ENDINGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def heard_again():
+    """A test runner may have been started with some of these ignored, which a program leaves as it is."""
+    for one in ENDINGS:
+        signal.signal(one, signal.SIG_DFL)
+
+
+def calls(*tools):
+    said = [("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "vault", "version": "1"}, "capabilities": {}})]
+    said += [("tools/call", {"name": name, "arguments": arguments}) for name, arguments in tools]
+    return "".join(json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n" for n, (method, params) in enumerate(said, 1))
+
+
+def revoked(stand_in, lease):
+    return [body["lease_id"] for method, path, body in stand_in.seen if path == "/v1/sys/leases/revoke"] == [lease]
+
+
+def signals(home, env, stand_in, save, address, token):
+    """Each way of asking a command to end, while it holds a login."""
+    with socket.socket() as silent:
+        # A database that takes the connection and never says a word.
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(16)
+        save(connection("held", "database/creds/ok", address, token),
+             connection("hanging", "database/creds/ok", address, token, port=silent.getsockname()[1]))
+        with open(f"{home}/config/schedules.toml", "w") as f:
+            f.write('[[schedule]]\nid = "s1"\nquery = "Who"\nconnection = "hanging"\ncron = "0 9 * * *"\nthen = "keep"\nform = "csv"\n')
+        for which in ENDINGS:
+            for command in (["mcp"], ["query", "Who", "--on", "hanging"], ["run", "s1"]):
+                stand_in.seen.clear()
+                run = subprocess.Popen([f"{lab.ROOT}/build/bloodql", *command], env=env, preexec_fn=heard_again, text=True,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                try:
+                    if command == ["mcp"]:
+                        run.stdin.write(calls(("run_query", {"connection": "held", "sql": "select 1", "reason": "A check"})))
+                        run.stdin.flush()
+                        run.stdout.readline(), run.stdout.readline()
+                    else:
+                        gate.until(lambda: stand_in.seen, 20)
+                        time.sleep(0.5)
+                    run.send_signal(which)
+                    code = run.wait(30)
+                finally:
+                    run.kill()
+                    run.wait()
+                files.check("VAULT-76", f"{command[0]} ended by {which.name} gives back its login first",
+                            revoked(stand_in, "database/creds/ok/1") and code == -which, (code, stand_in.seen))
+
+
+def gated(home, env, stand_in, save, address, token):
+    """An agent over HTTP that leaves, while ending its lease takes Vault some seconds."""
+    save(connection("gated", "database/creds/gated", address, token))
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    server = subprocess.Popen([f"{lab.ROOT}/build/bloodql", "mcp", "--http", "--port", str(port)], env=env,
+                              stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+    try:
+        server.stderr.readline()
+        with open(f"{home}/config/agents.token") as f:
+            caller = gate.Caller(port, f.read().strip())
+        caller.begin()
+        caller.tool("run_query", connection="gated", sql="select 1", reason="A check")
+        caller.send(None, method="DELETE")
+        gate.until(lambda: stand_in.waited, 20)
+        files.check("VAULT-77", "An agent over HTTP that leaves is given the time to end its lease", stand_in.waited == [True], stand_in.waited)
+    finally:
+        server.kill()
+        server.wait()
+
+
+def dumps(home, env, stand_in, save, address, token):
+    """The command of a tunnel runs after the login is there, so it sees what the program allows by then."""
+    save(connection("tunnel", "database/creds/ok", address, token, more=f'proxy_command = "ulimit -c > {home}/core; exit {{port}}"\n'))
+    hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+    subprocess.run([f"{lab.ROOT}/build/bloodql", "query", "Who", "--on", "tunnel"], env=env, capture_output=True, timeout=60,
+                   preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_CORE, (hard, hard)))
+    with open(f"{home}/core") as f:
+        limit = f.read().strip()
+    files.check("VAULT-78", "A command that uses Vault writes no core dump", hard != 0 and limit == "0", (hard, limit))
 
 
 def two_listeners():
@@ -142,6 +245,16 @@ def main():
         typed = program("query", "Who", "--on", "unwritten", VAULT_ADDR=address)
         files.check("VAULT-52", "A command the person types still takes the address from the environment",
                     [(method, sent) for method, _, sent in stand_in.seen] == [("GET", TOKEN)], (stand_in.seen, typed.stderr))
+
+        with serving(Quiet6, "::1") as six:
+            save(connection("six", "database/creds/shop", f"http://[::1]:{six.port}", token))
+            program("query", "Who", "--on", "six")
+            files.check("VAULT-74", "A Vault at an IPv6 address is asked, with its address in brackets",
+                        [sent for _, _, sent in six.seen] == [TOKEN] and six.hosts == [f"[::1]:{six.port}"], (six.seen, six.hosts))
+
+        signals(home, env, stand_in, save, address, token)
+        gated(home, env, stand_in, save, address, token)
+        dumps(home, env, stand_in, save, address, token)
 
         with serving(Quiet6, "::1", both) as other, serving(Quiet, "127.0.0.1", both) as meant, serving(Quiet6, "::1", only) as alone:
             save(connection("both", "database/creds/shop", f"http://localhost:{both}", token),

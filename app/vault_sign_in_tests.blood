@@ -588,3 +588,38 @@ test "VAULT-48 a login from Vault that the database refuses is said as that, on 
         }
     }
 }
+
+/// A stand-in for `pg_dump` that keeps what it was given, in its environment and on descriptor 3.
+priv fn sign_fake_dump(dir: str) needs { std.sys.Fs, std.os.Libc } {
+    let script = "#!/bin/sh\nif [ \"$$1\" = --version ]; then echo 'pg_dump (PostgreSQL) 19.0'; exit 0; fi\nenv > '$dir/env'\n: > '$dir/three'\n[ -e /dev/fd/3 ] && cat <&3 > '$dir/three' 2>/dev/null\nfor a in \"$$@\"; do case \"$$a\" in --file=*) : > \"$${a#--file=}\";; esac; done\n"
+    std.sys.Fs.write("$dir/pg_dump", std.bytes.of_str(script)) catch { _ => assert false }
+    let done = try { let fd = std.os.Libc.open("$dir/pg_dump", 0, 0)?; std.os.fchmod(fd, 0o700)? }
+    assert done is .Ok(_)
+}
+
+/// Backs up with the stand-in and gives the environment and the file it saw.
+priv fn sign_dumped(c: bloodql.connection.Connection, password: str, dir: str, name: str) -> (str, str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let s = c.open(password)
+    defer bloodql.db.Engines.close(s)
+    assert bloodql.db.backup(s, 1, bloodql.backup.save(bloodql.backup.Plan { kind: .Postgres, database: "shop", path: "$dir/$name.dump", tools: dir.clone() }))
+    let r = bloodql.db.wait_for(s, 1, 60_000)
+    defer bloodql.db.Engines.free(r.handle)
+    assert r.failure.message == ""
+    (std.sys.Fs.read_text("$dir/env") catch { _ => "" }, std.sys.Fs.read_text("$dir/three") catch { _ => "" })
+}
+
+@tag("lab")
+test "VAULT-79 a password from Vault reaches pg_dump in a file, never in its environment" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-dump")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        sign_fake_dump(dir)
+        let (env, three) = sign_dumped(sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN")), "", dir, "vault")
+        assert std.text.contains(env, "PGSERVICEFILE=/dev/fd/3") && !std.text.contains(env, "PGPASSWORD=")
+        assert std.text.starts_with(three, "[bloodql]\n") && std.text.contains(three, "\npassword=")
+        // A password that the person typed goes as before.
+        let (typed_env, _) = sign_dumped(lab("56417", .Postgres, "shop", "postgres"), "lab-only", dir, "typed")
+        assert std.text.contains(typed_env, "PGPASSWORD=lab-only\n")
+    }
+}
+

@@ -62,7 +62,8 @@ static int callers;
 static char token[128], own[4096];
 
 static void agent_free(Agent *a) {
-    end_pipes(&a->at);
+    // It may be ending leases of Vault, which takes up to four seconds.
+    end_pipes_after(&a->at, 5);
     pthread_mutex_destroy(&a->turn);
     free(a->text);
     free(a);

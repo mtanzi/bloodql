@@ -112,6 +112,8 @@ pub struct Connection {
     pub from_vault: bool = false
     pub vault_path: str = ""
     pub vault_secret: VaultSecret = .DynamicRole
+    /// A type that only a newer version knows, as it was saved. It is written back as it is, and nothing is read with it.
+    pub vault_newer: str = ""
     pub vault_address: str = ""
     pub vault_namespace: str = ""
     pub vault_token_file: str = ""
@@ -136,7 +138,7 @@ pub struct Connection {
 pub fn Connection.sign_in(c: Connection) -> SignIn { if c.from_vault { .Vault } else if c.password_from != "" { .Command } else { .Password } }
 
 /// Whether it has any setting of Vault, also one that is not in use.
-pub fn Connection.has_vault(c: Connection) -> bool { c.from_vault || c.vault_secret != .DynamicRole || c.vault_path != "" || c.vault_address != "" || c.vault_namespace != "" || c.vault_token_file != "" || c.vault_ca != "" || c.vault_user_key != "" || c.vault_password_key != "" }
+pub fn Connection.has_vault(c: Connection) -> bool { c.from_vault || c.vault_secret != .DynamicRole || c.vault_newer != "" || c.vault_path != "" || c.vault_address != "" || c.vault_namespace != "" || c.vault_token_file != "" || c.vault_ca != "" || c.vault_user_key != "" || c.vault_password_key != "" }
 
 /// Takes every setting of Vault out, so that it signs in with a password. BloodQL sends the Vault token of a person to the
 /// address in these settings, so they never come from somebody else.
@@ -146,6 +148,7 @@ pub fn Connection.leave_vault(mut c: Connection) {
     c.from_vault = false
     c.vault_path = ""
     c.vault_secret = .DynamicRole
+    c.vault_newer = ""
     c.vault_address = ""
     c.vault_namespace = ""
     c.vault_token_file = ""
@@ -221,7 +224,7 @@ pub fn Connection.open_holding(c: Connection, password: str, holder: str) -> u64
     if c.kind != .Sqlite { for (what, text) in [(0u32, c.proxy.clone()), (1u32, c.proxy_command.clone()), (2u32, c.server_name.clone())] { bloodql.db.Engines.way(session, what, text) } }
     if c.ssh != "" { for (what, text) in [(5u32, c.ssh_jump.clone()), (6u32, c.ssh_agent.clone())] { bloodql.db.Engines.way(session, what, text) } }
     if vault {
-        let more = bloodql.db.VaultMore { ca: c.vault_ca.clone(), user_key: c.vault_user_key.clone(), password_key: c.vault_password_key.clone() }
+        let more = bloodql.db.VaultMore { ca: c.vault_ca.clone(), user_key: c.vault_user_key.clone(), password_key: c.vault_password_key.clone(), newer: c.vault_newer != "" }
         bloodql.db.vault_from(session, holder, c.vault_path, c.vault_secret, c.vault_address, c.vault_namespace, c.vault_token_file, more)
     }
     else if c.password_from != "" && c.kind != .Sqlite { bloodql.db.Engines.password_from(session, c.password_from) }
@@ -524,7 +527,8 @@ pub fn write_all(list: [Connection]) -> str {
         // The other two sources are not written, so that older files stay as they are.
         if c.from_vault { push_line(mut out, "sign_in", "vault") }
         push_line(mut out, "vault_path", c.vault_path)
-        if c.from_vault || c.vault_secret != .DynamicRole { push_line(mut out, "vault_type", match c.vault_secret { .DynamicRole => "dynamic-role", .StaticRole => "static-role", .Kv => "kv" }) }
+        if c.vault_newer != "" { push_line(mut out, "vault_type", c.vault_newer) }
+        else if c.from_vault || c.vault_secret != .DynamicRole { push_line(mut out, "vault_type", match c.vault_secret { .DynamicRole => "dynamic-role", .StaticRole => "static-role", .Kv => "kv" }) }
         push_line(mut out, "vault_address", c.vault_address)
         push_line(mut out, "vault_namespace", c.vault_namespace)
         push_line(mut out, "vault_token_file", c.vault_token_file)
@@ -603,6 +607,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             vault_path: item.get_str("vault_path") ?? ""
             // `kv-v1` is from when KV version 1 was a type of its own.
             vault_secret: match item.get_str("vault_type") ?? "" { "static-role" => .StaticRole, "kv" => .Kv, "kv-v1" => .Kv, _ => .DynamicRole }
+            vault_newer: { let word = item.get_str("vault_type") ?? ""; if word == "" || word == "dynamic-role" || word == "static-role" || word == "kv" || word == "kv-v1" { "" } else { word.clone() } }
             vault_address: item.get_str("vault_address") ?? ""
             vault_namespace: item.get_str("vault_namespace") ?? ""
             vault_token_file: item.get_str("vault_token_file") ?? ""
@@ -880,4 +885,14 @@ test "CONN-31 a port written without quotes counts" {
     let list = read_all("[[connection]]\nname = 2026\nengine = \"postgres\"\nport = 6543\ndatabase = 7\nuser = \"ana\"\n")?
     assert list[0].port == "6543" && list[0].name == "2026" && list[0].database == "7" && list[0].user == "ana"
     assert read_all(write_all(list))?[0] == list[0]
+}
+
+test "VAULT-75 a type that only a newer version knows is kept and written back as it was" {
+    let text = "[[connection]]\nname = \"a\"\nsign_in = \"vault\"\nvault_path = \"p\"\nvault_type = \"a-type-of-later\"\n"
+    let list = read_all(text) catch { _ => { assert false; return } }
+    assert std.text.contains(write_all(list), "vault_type = \"a-type-of-later\"\n")
+    assert list[0].from_vault && list[0].has_vault()
+    let left = list[0].clone()
+    left.leave_vault()
+    assert !left.has_vault() && !std.text.contains(write_all([left]), "vault_type")
 }

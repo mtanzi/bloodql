@@ -80,6 +80,7 @@ fn vault_hint(c: bloodql.connection.Connection, code: str) -> str {
         "vault-token" => "Run vault login in a terminal, with the same address and namespace, and test again."
         "vault-path" => "Try vault read with this path in a terminal. A KV version 2 secret has data after the name of its engine, as in secret/data/shop, and version 1 does not."
         "vault-denied" => "The policy of the token needs to read this path, or the token has expired. A dynamic role also needs to update sys/leases/renew and sys/leases/revoke."
+        "vault-type" => "Update BloodQL, or choose another Type under Sign in with."
         "vault-sealed" => "Run vault status in a terminal. It says Sealed true until somebody unseals Vault."
         "vault-busy" => "Wait a few seconds and test again. Whoever runs Vault sets how many requests it takes."
         "vault-redirect" => "Under Address, write the address of the active server or of what stands before all of them. vault status calls it Active Node Address."

@@ -228,12 +228,14 @@ Pipes start_pipes(const char *const *args) { return start_both(args, environ, NU
 
 Pipes start_talk(const char *const *args, char *const *env, int *errors) { return start_both(args, env, errors); }
 
-void end_pipes(Pipes *p) {
+void end_pipes(Pipes *p) { end_pipes_after(p, 2); }
+
+void end_pipes_after(Pipes *p, int seconds) {
     if (p->in >= 0) close(p->in);
     if (p->out >= 0) close(p->out);
     p->in = p->out = -1;
     if (p->pid <= 0) return;
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < seconds * 50; i++) {
         pid_t done = waitpid(p->pid, NULL, WNOHANG);
         if (done == p->pid || (done < 0 && errno != EINTR)) { p->pid = -1; return; }
         usleep(20000);

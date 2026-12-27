@@ -1090,6 +1090,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             if c.proxy_command != "" { c.proxy_command = "a command of the person" }
             // Where Vault is and what is read there is the person's own, like a command. That it signs in with Vault is said.
             if c.vault_path != "" { c.vault_path = "a setting of the person" }
+            if c.vault_newer != "" { c.vault_newer = "a setting of the person" }
             if c.vault_address != "" { c.vault_address = "a setting of the person" }
             if c.vault_namespace != "" { c.vault_namespace = "a setting of the person" }
             if c.vault_token_file != "" { c.vault_token_file = "a setting of the person" }

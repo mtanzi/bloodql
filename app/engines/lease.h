@@ -22,6 +22,8 @@ void vault_refused(uint64_t share);
 // For when the app ends. Ends every lease and waits for Vault for a few seconds at most. It also runs by itself when the
 // process exits, but not when another program takes its place.
 void vault_end_all(void);
+// The same when the process is ending, so that no session gets a login after it.
+void vault_end_for_good(void);
 
 // Ends a lease that nobody will use, without waiting for Vault.
 void vault_end_lease(const VaultWhere *where, const char *lease, const char *path);

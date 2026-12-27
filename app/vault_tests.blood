@@ -429,3 +429,33 @@ test "VAULT-53 a reply with a vertical tab or a form feed is read and never ends
         }
     }
 }
+
+test "VAULT-74 an IPv6 address is read, and this computer is the same everywhere" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-vault")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = "$dir/token"
+        std.sys.Fs.write("$token", std.bytes.of_str("an-id-somebody-chose"))?
+        // Nothing listens on port 1, so an address that is taken ends as one that cannot be reached.
+        for address in ["http://[::1]:1", "http://[0:0:0:0:0:0:0:1]:1", "http://127.0.0.2:1", "http://127.0.0.1:1", "https://[::1]:1/"] {
+            assert ask("database/creds/shop", .DynamicRole, address, token).why == "vault-unreachable"
+        }
+        // Another computer is only reached with encryption, and brackets hold an IPv6 address and nothing else.
+        for address in ["http://[::2]:1", "http://[fe80::1]:1", "http://128.0.0.1:1", "http://[127.0.0.1]:1", "http://[localhost]:1", "http://[::1]8200", "http://[::1"] {
+            assert ask("database/creds/shop", .DynamicRole, address, token).why == "vault-address"
+        }
+    }
+}
+
+test "VAULT-75 a type that only a newer version knows asks nothing of Vault and says so" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let c = bloodql.connection.Connection { id: "newer", name: "Shop", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, from_vault: true,
+                                                vault_path: "database/creds/shop", vault_address: "http://127.0.0.1:1", vault_newer: "a-type-of-later" }
+        let s = c.open("")
+        defer bloodql.db.Engines.close(s)
+        assert bloodql.db.run(s, 1, .Read, 1, [bloodql.db.Statement.of("select 1")])
+        let r = bloodql.db.wait_for(s, 1, 60_000)
+        defer bloodql.db.Engines.free(r.handle)
+        assert r.failure.code == "vault-type" && std.text.contains(r.failure.message, "made by a newer version")
+    }
+}

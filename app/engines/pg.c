@@ -6,6 +6,7 @@
 #include "papers.h"
 #include "tunnel.h"
 
+#include <ctype.h>
 #include <libpq-fe.h>
 #include <netdb.h>
 #include <poll.h>
@@ -184,6 +185,12 @@ static void pg_close(Session *s) {
     free(e);
 }
 
+// A line of a service file ends a value, loses blanks at its end and can only be so long.
+static bool fits_a_service(const char *value) {
+    size_t n = strlen(value);
+    return n < 900 && !strpbrk(value, "\r\n") && !isspace((unsigned char)value[n - 1]);
+}
+
 void pg_reach(Session *s, Reach *to) {
     PGconn *c = s->conn;
     int v = PQserverVersion(c);
@@ -192,20 +199,29 @@ void pg_reach(Session *s, Reach *to) {
     snprintf(to->named, sizeof to->named, "%d.%d", to->major, v % 10000);
     // Every setting of this connection has a name in the environment, so the program gets the same one, tunnel and all.
     PQconninfoOption *all = PQconninfo(c);
+    const char *given = NULL;
     for (PQconninfoOption *o = all; o && o->keyword; o++) {
         if (!o->envvar || !o->val || !*o->val) continue;
+        // Others on this computer can read the environment of a program, so a password from Vault goes the other way.
+        if (s->vault && !strcmp(o->keyword, "password") && fits_a_service(o->val)) { given = o->val; continue; }
         buf_say(&to->env, o->envvar);
         buf_add(&to->env, "=", 1);
         buf_add(&to->env, o->val, strlen(o->val) + 1);
     }
     // The passphrase of a client key has no name there, so the program reads it as a service that only it can see.
     char *key = setting(s->target, "sslkey", ""), *opens = *key ? secret_of(s, s->key_password, "#key") : copy_text("");
-    if (*opens) {
+    if (*opens || given) {
         const char more[] = "PGSERVICE=bloodql\0PGSERVICEFILE=/dev/fd/3";
         buf_add(&to->env, more, sizeof more);
-        buf_say(&to->options, "[bloodql]\nsslpassword=");
-        buf_say(&to->options, opens);
-        buf_add(&to->options, "\n", 2);
+        buf_say(&to->options, "[bloodql]\n");
+        const char *names[] = { "sslpassword=", "password=" }, *values[] = { opens, given };
+        for (int i = 0; i < 2; i++) {
+            if (!values[i] || !*values[i]) continue;
+            buf_say(&to->options, names[i]);
+            buf_say(&to->options, values[i]);
+            buf_add(&to->options, "\n", 1);
+        }
+        buf_add(&to->options, "", 1);
     }
     free(key);
     secret_wipe(opens);

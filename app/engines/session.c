@@ -1472,6 +1472,48 @@ void bql_finish(void) {
     vault_end_all();
 }
 
+// Ending on a signal. A handler may do next to nothing, so it wakes a thread that does the rest.
+static int signalled[2] = { -1, -1 };
+
+static void on_signal(int which) {
+    int kept = errno;
+    unsigned char one = (unsigned char)which;
+    ssize_t ignored = write(signalled[1], &one, 1);
+    (void)ignored;
+    errno = kept;
+}
+
+static void *signal_main(void *arg) {
+    (void)arg;
+    unsigned char which = 0;
+    ssize_t n;
+    do n = read(signalled[0], &which, 1); while (n < 0 && errno == EINTR);
+    if (n != 1) return NULL;
+    bql_finish();
+    vault_end_for_good();
+    // Now as the signal would have ended it, so whoever sent it sees that it did.
+    signal(which, SIG_DFL);
+    raise(which);
+    _exit(128 + which);
+}
+
+// For a command without a window. Ctrl C, a logout or a program that stops it ends it the usual way, with the leases of
+// Vault ended first. A second one of the same kind ends it at once. A signal that is ignored stays ignored.
+void bql_end_on_signal(void) {
+    if (signalled[0] >= 0 || pipe(signalled) != 0) return;
+    for (int i = 0; i < 2; i++) fcntl(signalled[i], F_SETFD, FD_CLOEXEC);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, signal_main, NULL) != 0) return;
+    pthread_detach(thread);
+    const int ends[] = { SIGINT, SIGTERM, SIGHUP };
+    for (int i = 0; i < 3; i++) {
+        struct sigaction now = { 0 }, ours = { .sa_handler = on_signal, .sa_flags = SA_RESTART | SA_RESETHAND };
+        if (sigaction(ends[i], NULL, &now) != 0 || now.sa_handler == SIG_IGN) continue;
+        sigemptyset(&ours.sa_mask);
+        sigaction(ends[i], &ours, NULL);
+    }
+}
+
 // Blood holds results as plain numbers.
 static Result *held(uint64_t handle) { return (Result *)(uintptr_t)handle; }
 

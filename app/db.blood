@@ -26,6 +26,8 @@ extern service Engines {
     fn vault_token(text: [u8]) -> u32 = "bql_vault_token_written"
     /// From now on the address of Vault comes from a connection alone, never from `VAULT_ADDR` or `VAULT_AGENT_ADDR`.
     fn vault_address_written() = "bql_vault_address_written"
+    /// From now on Ctrl C and the like end the program with the leases of Vault ended first.
+    fn end_on_signal() = "bql_end_on_signal"
     /// For tests. How long a held login has left, a clock that moves on, and what is done with a login of an age.
     fn vault_left(connection: [u8]) -> i64 = "bql_vault_left"
     fn vault_later(seconds: u64) = "bql_vault_later"
@@ -161,7 +163,9 @@ priv fn secret_number(secret: bloodql.connection.VaultSecret) -> u32 { match sec
 
 /// What a connection may leave empty besides the address, the namespace and the token file. The CA file (`ca`) is then
 /// `VAULT_CACERT`, and the keys of a KV secret are `username` and `password`.
-pub struct VaultMore { pub ca: str = "", pub user_key: str = "", pub password_key: str = "" }
+pub struct VaultMore { pub ca: str = "", pub user_key: str = "", pub password_key: str = ""
+    /// The type of secret is one that only a newer version knows, so Vault is not asked.
+    pub newer: bool = false }
 
 priv fn vault_values(path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str, more: VaultMore) -> Statement {
     Statement { sql: path.clone(), values: [.Some(address.clone()), .Some(space.clone()), .Some(token_file.clone()), .Some("${secret_number(secret)}"),
@@ -192,7 +196,7 @@ pub fn vault_login(session: u64, ticket: u64, connection: str, path: str, secret
 /// The session signs in with a login from Vault, asked for each time it connects and held under the name `connection`.
 /// Said before the first request. The other arguments are those of `vault_fetch_with`.
 pub fn vault_from(session: u64, connection: str, path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str, more: VaultMore) needs { Engines } {
-    Engines.vault_from(session, connection, path, secret_number(secret), address, space, token_file, more.ca, more.user_key, more.password_key)
+    Engines.vault_from(session, connection, path, if more.newer { 3 } else { secret_number(secret) }, address, space, token_file, more.ca, more.user_key, more.password_key)
 }
 
 /// The user that Vault gave a session, or nothing when its login does not come from there or it has not signed in yet.
@@ -297,6 +301,7 @@ pub fn told_outside(f: Failure) -> str {
         "vault-path" => "Vault has nothing at the secret path of this connection. The person can check the path and its type."
         "vault-denied" => "Vault does not let the token read the secret of this connection. The person can ask for a policy that allows it, or sign in with vault login again if the token has expired."
         "vault-no-login" => "The secret in Vault holds no login for this connection. The person can check it in BloodQL."
+        "vault-type" => "This connection was made by a newer version of BloodQL. The person can update it or choose another type."
         "vault-sealed" => "Vault is sealed or not ready. Somebody there has to unseal it."
         "vault-busy" => "Vault takes no more requests right now. Trying again in a moment can work."
         "vault-redirect" => "Vault sends on to another server, which BloodQL does not follow. The person can write the address of the active server."

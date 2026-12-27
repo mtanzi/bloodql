@@ -8,13 +8,13 @@
 #include "read.h"
 #include "web.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -97,7 +97,16 @@ static bool address_is_written;
 
 void bql_vault_address_written(void) { address_is_written = true; }
 
+// A dump of this process would hold the token and the logins, so none is written once Vault is in use.
+static void no_core_dumps(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_CORE, &limit) != 0 || !limit.rlim_cur) return;
+    limit.rlim_cur = 0;
+    setrlimit(RLIMIT_CORE, &limit);
+}
+
 void vault_place(const VaultAsk *ask, VaultWhere *where) {
+    no_core_dumps();
     VaultEnv env = { address_is_written ? NULL : getenv("VAULT_AGENT_ADDR"), address_is_written ? NULL : getenv("VAULT_ADDR"),
                      getenv("VAULT_NAMESPACE"), getenv("VAULT_CACERT"), getenv("HOME") };
     settle(ask, &env, where);
@@ -132,12 +141,6 @@ static const char *read_token(const char *file, char *out, size_t room) {
     // Anything else could add a header of its own.
     for (size_t i = 0; i < n; i++) if ((unsigned char)out[i] <= ' ' || out[i] == 0x7f) return "The file %s does not hold a Vault token. Sign in with vault login again.";
     return NULL;
-}
-
-// A Vault on this computer also takes a token with an id somebody chose, as a dev server can have.
-static bool token_here(const char *host) {
-    struct in_addr four;
-    return !strcmp(host, "localhost") || !strcmp(host, "::1") || (inet_pton(AF_INET, host, &four) == 1 && ntohl(four.s_addr) >> 24 == 127);
 }
 
 // Whether the text is a token as Vault makes one. Anything else in the file, such as an API key, stays on this computer.
@@ -244,7 +247,9 @@ static char *text_at(const char *p, const char *end) {
     if (!p || p >= end || *p != '"') return NULL;
     const char *stop = json_over(p, end, 0);
     if (!stop) return NULL;
+    // All the room at once, since what it holds is never longer than what it was written as, and growing would leave a copy.
     Buf b = { 0 };
+    buf_room(&b, (size_t)(stop - p));
     json_plain(&b, p + 1, (size_t)(stop - p) - 2);
     char *out = b.len && b.len <= MOST_VALUE && !memchr(b.data, 0, b.len) ? copy_bytes((const uint8_t *)b.data, b.len) : NULL;
     wipe_buf(&b);
@@ -577,7 +582,8 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
     const char *wrong;
     char text[900];
     // A token written in a field would be said in a message about that field, or sent as part of an address.
-    if (token_written(where->address)) fail(r, "vault-address", "The address of Vault is written as a token. Write the address there, and keep the token in its file.");
+    if (ask && ask->kind > VAULT_KV) fail(r, "vault-type", "This connection was made by a newer version of BloodQL, which reads a type of secret that this one does not know. Update BloodQL, or choose another Type.");
+    else if (token_written(where->address)) fail(r, "vault-address", "The address of Vault is written as a token. Write the address there, and keep the token in its file.");
     else if (token_written(where->namespace_)) fail(r, "vault-address", "The Vault namespace is written as a token. Write the name of the namespace there.");
     else if (token_written(where->token_file)) fail(r, "vault-token-file", "The Vault token file is written as a token. Write the path of the file that holds it.");
     else if (token_written(where->cacert)) fail(r, "vault-certificate", "The CA certificate is written as a token. Write the path of the file of the CA.");
@@ -599,7 +605,8 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
     else if ((wrong = read_token(where->token_file, token, MOST_TOKEN))) {
         snprintf(text, sizeof text, wrong, where->token_file);
         fail(r, "vault-token-file", text);
-    } else if (!token_here(j->at.host) && !token_shaped(token)) {
+    // A Vault on this computer also takes a token with an id somebody chose, as a dev server can have.
+    } else if (!web_here(j->at.host) && !token_shaped(token)) {
         snprintf(text, sizeof text, "The file %s does not hold a Vault token. Sign in with vault login again. A Vault on another computer is only sent a token as Vault makes them, such as one that begins with hvs.", where->token_file);
         fail(r, "vault-token-file", text);
     } else {

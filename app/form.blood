@@ -281,7 +281,7 @@ fn choose(mut f: Form, what: Choice, at: u64) {
             // Only Vault is stored as the source, and a command is what makes it Command. So leaving Command drops the command.
             if way != .Command { f.c.password_from = "" }
         }
-        .VaultType => f.c.vault_secret = match at { 0 => .DynamicRole, 1 => .StaticRole, _ => .Kv }
+        .VaultType => { f.c.vault_newer = ""; f.c.vault_secret = match at { 0 => .DynamicRole, 1 => .StaticRole, _ => .Kv } }
         .Access => f.c.access = if at == 0 { .ReadOnly } else if at == 1 { .Name } else { .Ask }
         .Level => f.c.guard(match at { 0 => .Open, 1 => .Careful, _ => .Paranoid })
         .Terminal => f.c.terminal = at == 1
@@ -343,6 +343,7 @@ fn ready(mut f: Form) -> bool needs { bloodql.db.Engines } {
     if bloodql.connection.is_vault_token(f.c.vault_ca) { f.c.vault_ca = "" }
     if bloodql.connection.is_vault_token(f.c.vault_user_key) { f.c.vault_user_key = "" }
     if bloodql.connection.is_vault_token(f.c.vault_password_key) { f.c.vault_password_key = "" }
+    if bloodql.connection.is_vault_token(f.c.vault_newer) { f.c.vault_newer = "" }
     if f.signs() == .Vault && std.text.trim(f.c.vault_path) == "" {
         f.said = "Fill in the secret path, or choose Password."
         f.good = false
@@ -559,7 +560,7 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
 fn same_server(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> bool {
     a.id == b.id && a.kind == b.kind && a.target() == b.target() && a.ssh == b.ssh && a.ssh_key == b.ssh_key && a.ssh_jump == b.ssh_jump && a.ssh_agent == b.ssh_agent
         && a.proxy == b.proxy && a.proxy_command == b.proxy_command && a.server_name == b.server_name
-        && a.password_from == b.password_from && a.from_vault == b.from_vault && a.vault_path == b.vault_path && a.vault_secret == b.vault_secret && a.vault_address == b.vault_address && a.vault_namespace == b.vault_namespace && a.vault_token_file == b.vault_token_file && a.vault_ca == b.vault_ca && a.vault_user_key == b.vault_user_key && a.vault_password_key == b.vault_password_key && a.begins == b.begins && a.stop_after == b.stop_after && a.rest_after == b.rest_after && a.single == b.single
+        && a.password_from == b.password_from && a.from_vault == b.from_vault && a.vault_path == b.vault_path && a.vault_secret == b.vault_secret && a.vault_newer == b.vault_newer && a.vault_address == b.vault_address && a.vault_namespace == b.vault_namespace && a.vault_token_file == b.vault_token_file && a.vault_ca == b.vault_ca && a.vault_user_key == b.vault_user_key && a.vault_password_key == b.vault_password_key && a.begins == b.begins && a.stop_after == b.stop_after && a.rest_after == b.rest_after && a.single == b.single
         // What runs after connecting may change something only where changes are allowed.
         && (a.begins == "" || (a.access == .ReadOnly) == (b.access == .ReadOnly))
 }
@@ -639,7 +640,7 @@ priv fn sign_in_fields(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View
     choice_row(mut v, t, "sign-in", "Sign in with", ["Password", "Command", "Vault"], match way { .Password => 0, .Command => 1, .Vault => 2 }, .SignIn)
     if way == .Vault {
         entry(mut v, t, "vault-path", "Secret path", "database/creds/shop", c.vault_path, .Fill, .VaultPath)
-        choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV"], match c.vault_secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 }, .VaultType)
+        choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV"], if c.vault_newer != "" { 3 } else { match c.vault_secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }, .VaultType)
         if takes_keys(c.vault_secret) {
             v.row("vault-keys", ui.Box { gap: 12.0 }) { mut v =>
                 entry(mut v, t, "vault-user-key", "Username key", "username", c.vault_user_key, .Fill, .VaultUserKey)
