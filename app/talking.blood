@@ -634,8 +634,7 @@ test "VAULT-50 the assistant is told of a failure of Vault without where Vault i
     provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
         let dir = std.os.temp_dir("/tmp", "bloodql-told")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
-        let c = bloodql.connection.Connection { id: "told", name: "Shop", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, from_vault: true,
-                                                vault_path: "database/creds/shop", vault_address: "http://127.0.0.1:1", vault_token_file: "$dir/private-token-file" }
+        let c = bloodql.connection.Connection { id: "told", name: "Shop", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop", address: "http://127.0.0.1:1", token_file: "$dir/private-token-file" } }
         let session = c.open("")
         defer bloodql.db.Engines.close(session)
         assert bloodql.db.run(session, 7, .Read, 1, [bloodql.db.Statement.of("select 1")])

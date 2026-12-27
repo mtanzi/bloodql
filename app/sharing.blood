@@ -200,9 +200,7 @@ test "CONN-29 a file from somebody else brings no command, and its SQL is seen b
 
 /// A connection that signs in with Vault, with something in every setting of it.
 priv fn vaulted() -> bloodql.connection.Connection {
-    bloodql.connection.Connection { id: "v", name: "Shop", host: "db.internal", database: "shop", user: "left-over", from_vault: true, vault_path: "database/creds/private-role",
-                                    vault_secret: .Kv, vault_address: "https://vault.internal:8200", vault_namespace: "team-private", vault_token_file: "~/private-token",
-                                    vault_ca: "~/private-ca.pem", vault_user_key: "private-user-key", vault_password_key: "private-pass-key" }
+    bloodql.connection.Connection { id: "v", name: "Shop", host: "db.internal", database: "shop", user: "left-over", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/private-role", secret: .Kv, address: "https://vault.internal:8200", space: "team-private", token_file: "~/private-token", ca: "~/private-ca.pem", user_key: "private-user-key", password_key: "private-pass-key" }, }
 }
 
 /// What must not be in anything that leaves this computer.
@@ -223,7 +221,7 @@ test "VAULT-29 a shared connection has no settings of Vault, in a file or in a l
         assert found.len() == 1 && !found[0].c.has_vault() && found[0].c.sign_in() == .Password && found[0].c.host == "db.internal" && found[0].c.user == ""
         // Also after another way to sign in was chosen, the settings are still in the connection.
         let typed = c.clone()
-        typed.from_vault = false
+        typed.vault.used = false
         typed.password_from = "echo hush"
         typed.begins = "set role 'x' -- token"
         let (second, words) = share_file([typed.clone(), c.clone()], "Both", dir, dir)?
@@ -249,5 +247,5 @@ test "VAULT-30 a file from somebody else or a link never signs in with Vault" {
     let .Some((c, _)) = bloodql.connection.from_link("postgres://db.example.com/shop?sign_in=vault&vault_path=database/creds/x&vault_address=https://evil.example.com&vault_token_file=/etc/passwd&vault_namespace=a&vault_type=kv&vault_ca=/etc/passwd&vault_username_key=a&vault_password_key=b") else { assert false; return }
     assert !c.has_vault()
     // What this person has saved in the other BloodQL stays theirs.
-    assert from_beside(bloodql.connection.write_all([vaulted()]))[0].c.from_vault
+    assert from_beside(bloodql.connection.write_all([vaulted()]))[0].c.vault.used
 }

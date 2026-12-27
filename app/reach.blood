@@ -75,8 +75,8 @@ fn vault_hint(c: bloodql.connection.Connection, code: str) -> str {
     match code {
         "vault-address" => "Check Address and Namespace in this connection. An empty field is taken from VAULT_ADDR or VAULT_NAMESPACE."
         "vault-unreachable" => "Run vault status in a terminal. A VPN may be needed, since SSH and the proxy of this connection are not used for Vault."
-        "vault-certificate" => if c.vault_ca == "" { "Name the file of the CA of Vault under CA certificate, or set VAULT_CACERT where BloodQL is started. The one on the Encryption page is only for the database." } else { "CA certificate under Sign in with has to hold the CA of Vault. Empty it to use VAULT_CACERT. The one on the Encryption page is only for the database." }
-        "vault-token-file" => if c.vault_token_file == "" { "vault login writes the token to ~/.vault-token. A token that is kept elsewhere needs its file under Token file." } else { "vault login writes the token to ~/.vault-token. Empty the field Token file to read it there." }
+        "vault-certificate" => if c.vault.ca == "" { "Name the file of the CA of Vault under CA certificate, or set VAULT_CACERT where BloodQL is started. The one on the Encryption page is only for the database." } else { "CA certificate under Sign in with has to hold the CA of Vault. Empty it to use VAULT_CACERT. The one on the Encryption page is only for the database." }
+        "vault-token-file" => if c.vault.token_file == "" { "vault login writes the token to ~/.vault-token. A token that is kept elsewhere needs its file under Token file." } else { "vault login writes the token to ~/.vault-token. Empty the field Token file to read it there." }
         "vault-token" => "Run vault login in a terminal, with the same address and namespace, and test again."
         "vault-path" => "Try vault read with this path in a terminal. A KV version 2 secret has data after the name of its engine, as in secret/data/shop, and version 1 does not."
         "vault-denied" => "The policy of the token needs to read this path, or the token has expired. A dynamic role also needs to update sys/leases/renew and sys/leases/revoke."
@@ -84,7 +84,7 @@ fn vault_hint(c: bloodql.connection.Connection, code: str) -> str {
         "vault-sealed" => "Run vault status in a terminal. It says Sealed true until somebody unseals Vault."
         "vault-busy" => "Wait a few seconds and test again. Whoever runs Vault sets how many requests it takes."
         "vault-redirect" => "Under Address, write the address of the active server or of what stands before all of them. vault status calls it Active Node Address."
-        "vault-no-login" => if c.vault_secret == .Kv { "Check Username key and Password key in this connection, and that Type fits the path." } else { "The keys have to be called username and password. Check that Type fits the path." }
+        "vault-no-login" => if c.vault.secret == .Kv { "Check Username key and Password key in this connection, and that Type fits the path." } else { "The keys have to be called username and password. Check that Type fits the path." }
         "vault-answer" => "Check that the address leads to Vault itself and not to a sign-in page, and that vault status says it is unsealed."
         _ => ""
     }
@@ -242,7 +242,7 @@ test "CONN-27 a certificate says whom it is from and warns two weeks before it e
 }
 
 test "VAULT-34 every failure of Vault stops at the Vault step with its own hint" {
-    let c = bloodql.connection.Connection { host: "db", tls: .Full, ssh: "ana@far", begins: "set role analyst", from_vault: true, vault_path: "database/creds/shop" }
+    let c = bloodql.connection.Connection { host: "db", tls: .Full, ssh: "ana@far", begins: "set role analyst", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop" } }
     let hints: Vec<str> = []
     for code in ["vault-address", "vault-unreachable", "vault-certificate", "vault-token-file", "vault-token", "vault-path", "vault-denied", "vault-no-login", "vault-answer"] {
         // What Vault says can speak of certificates or of being refused, which is not the database.
@@ -255,7 +255,7 @@ test "VAULT-34 every failure of Vault stops at the Vault step with its own hint"
     }
     // The hint says where the file is expected and what writes it, and never repeats what was typed under Token file.
     assert std.text.contains(to_try(c, .Vault, "vault-token-file", ""), "vault login writes the token to ~/.vault-token")
-    c.vault_token_file = "hvs.pasted-token-41b7"
+    c.vault.token_file = "hvs.pasted-token-41b7"
     assert !std.text.contains(to_try(c, .Vault, "vault-token-file", ""), "hvs.")
 
     let steps = steps_of(c, .Some(.Vault))
@@ -267,39 +267,39 @@ test "VAULT-34 every failure of Vault stops at the Vault step with its own hint"
     assert later[0].ok == .Some(true) && later[4].ok == .Some(false)
 
     // A connection with a password or a command has no Vault step, whatever was left under Vault.
-    c.from_vault = false
+    c.vault.used = false
     let without = steps_of(c, .None)
     assert without.len() == 5 && without[0].name == "SSH"
 }
 
 test "VAULT-44 the hint of a KV secret without a login names the key that was not found" {
-    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "secret/data/shop", vault_secret: .Kv }
+    let c = bloodql.connection.Connection { host: "db", vault: bloodql.connection.VaultSettings { used: true, path: "secret/data/shop", secret: .Kv } }
     let hint = to_try(c, .Vault, "vault-no-login", "What Vault said.")
     assert std.text.contains(hint, "Username key and Password key")
     assert with_missing(.Vault, "The key db_pass was not found.", hint) == "The key db_pass was not found. $hint"
     assert with_missing(.Vault, "", hint) == hint
     // What a database adds to a failure of its own is not put before a hint.
     assert with_missing(.SignIn, "A hint of the server.", "Check the user and the password.") == "Check the user and the password."
-    c.vault_secret = .DynamicRole
+    c.vault.secret = .DynamicRole
     assert std.text.contains(to_try(c, .Vault, "vault-no-login", ""), "username and password")
 }
 
 test "VAULT-45 the hint of a certificate that is not trusted points at the field that is in use" {
-    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "database/creds/shop" }
+    let c = bloodql.connection.Connection { host: "db", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop" } }
     assert std.text.contains(to_try(c, .Vault, "vault-certificate", ""), "set VAULT_CACERT")
-    c.vault_ca = "/home/ana/private-ca.pem"
+    c.vault.ca = "/home/ana/private-ca.pem"
     let hint = to_try(c, .Vault, "vault-certificate", "")
     assert std.text.contains(hint, "Empty it to use VAULT_CACERT") && !std.text.contains(hint, "private-ca")
 }
 
 test "VAULT-48 a refused login that Vault gave points at Vault, and a typed one keeps its words" {
-    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "database/creds/shop" }
+    let c = bloodql.connection.Connection { host: "db", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop" } }
     let message = "The database refused the login Vault gave. Password authentication failed for user \"v-token-shop-1\". $CHECK_ROLE"
     let found = stage_of(LOGIN_REFUSED, message)
     assert found == .SignIn && to_try(c, found, LOGIN_REFUSED, message) == CHECK_ROLE
     let steps = steps_of(c, .Some(found))
     assert steps[0].name == "Vault" && steps[0].ok == .Some(true) && steps[steps.len() - 1].ok == .Some(false)
-    c.from_vault = false
+    c.vault.used = false
     for command in ["", "pass show shop"] {
         c.password_from = command.clone()
         assert to_try(c, .SignIn, "28P01", "password authentication failed for user \"ana\"") == "Check the user and the password."
@@ -307,7 +307,7 @@ test "VAULT-48 a refused login that Vault gave points at Vault, and a typed one 
 }
 
 test "VAULT-67 each of a sealed, a busy and a standby Vault has a hint of its own" {
-    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "database/creds/shop" }
+    let c = bloodql.connection.Connection { host: "db", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop" } }
     for (code, tip) in [("vault-sealed", "unseals"), ("vault-busy", "test again"), ("vault-redirect", "active server")] {
         assert stage_of(code, "What Vault said.") == .Vault
         assert std.text.contains(to_try(c, .Vault, code, "What Vault said."), tip)
@@ -326,7 +326,7 @@ test "VAULT-68 what to try after a refused login is added once, from the code" {
 }
 
 test "VAULT-69 a path that a token may not read can also be an expired token" {
-    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "database/creds/shop" }
+    let c = bloodql.connection.Connection { host: "db", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop" } }
     assert std.text.contains(to_try(c, .Vault, "vault-denied", ""), "or the token has expired")
     let f = bloodql.db.Failure { message: "", code: "vault-denied", hint: "", position: 0, statement: 0 }
     assert std.text.contains(bloodql.db.told_outside(f), "if the token has expired")

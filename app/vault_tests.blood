@@ -449,8 +449,7 @@ test "VAULT-74 an IPv6 address is read, and this computer is the same everywhere
 
 test "VAULT-75 a type that only a newer version knows asks nothing of Vault and says so" {
     provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
-        let c = bloodql.connection.Connection { id: "newer", name: "Shop", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, from_vault: true,
-                                                vault_path: "database/creds/shop", vault_address: "http://127.0.0.1:1", vault_newer: "a-type-of-later" }
+        let c = bloodql.connection.Connection { id: "newer", name: "Shop", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop", address: "http://127.0.0.1:1", newer: "a-type-of-later" } }
         let s = c.open("")
         defer bloodql.db.Engines.close(s)
         assert bloodql.db.run(s, 1, .Read, 1, [bloodql.db.Statement.of("select 1")])

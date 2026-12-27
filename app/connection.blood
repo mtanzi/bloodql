@@ -63,6 +63,85 @@ pub enum SignIn { Password, Command, Vault }
 @derive(Copy, Eq, Show)
 pub enum VaultSecret { DynamicRole, StaticRole, Kv }
 
+/// How to sign in with Vault, as a connection has it. Only settings, never a token or anything Vault gave. It is one
+/// value, so that it is compared and taken out as a whole. A new setting is a field here, a line in `vault_read`, `write`,
+/// `hidden`, `drop_tokens` and `asked`, and its field in the form.
+@derive(Eq)
+pub struct VaultSettings {
+    /// Whether the login comes from Vault.
+    pub used: bool = false
+    pub path: str = ""
+    pub secret: VaultSecret = .DynamicRole
+    /// A type that only a newer version knows, as it was saved. It is written back as it is, and nothing is read with it.
+    pub newer: str = ""
+    pub address: str = ""
+    /// The namespace.
+    pub space: str = ""
+    pub token_file: str = ""
+    /// The CA file for Vault's certificate, in place of `VAULT_CACERT`, and the keys of a KV secret that hold the login.
+    pub ca: str = ""
+    pub user_key: str = ""
+    pub password_key: str = ""
+}
+
+/// The settings of an entry in a file of connections.
+fn vault_read(item: toml.Value) -> VaultSettings {
+    let word = item.get_str("vault_type") ?? ""
+    // `kv-v1` is from when KV version 1 was a type of its own.
+    let secret: VaultSecret = match word { "static-role" => .StaticRole, "kv" => .Kv, "kv-v1" => .Kv, _ => .DynamicRole }
+    let newer = if word == "" || word == "dynamic-role" || word == "static-role" || word == "kv" || word == "kv-v1" { "" } else { word.clone() }
+    VaultSettings {
+        used: (item.get_str("sign_in") ?? "") == "vault", path: item.get_str("vault_path") ?? "", secret, newer
+        address: item.get_str("vault_address") ?? "", space: item.get_str("vault_namespace") ?? "", token_file: item.get_str("vault_token_file") ?? ""
+        ca: item.get_str("vault_ca") ?? "", user_key: item.get_str("vault_username_key") ?? "", password_key: item.get_str("vault_password_key") ?? ""
+    }
+}
+
+priv fn VaultSettings.write(v: VaultSettings, mut out: str) {
+    // The other two sources are not written, so that older files stay as they are.
+    if v.used { push_line(mut out, "sign_in", "vault") }
+    push_line(mut out, "vault_path", v.path)
+    if v.newer != "" { push_line(mut out, "vault_type", v.newer) }
+    else if v.used || v.secret != .DynamicRole { push_line(mut out, "vault_type", match v.secret { .DynamicRole => "dynamic-role", .StaticRole => "static-role", .Kv => "kv" }) }
+    push_line(mut out, "vault_address", v.address)
+    push_line(mut out, "vault_namespace", v.space)
+    push_line(mut out, "vault_token_file", v.token_file)
+    push_line(mut out, "vault_ca", v.ca)
+    push_line(mut out, "vault_username_key", v.user_key)
+    push_line(mut out, "vault_password_key", v.password_key)
+}
+
+/// The same settings without what they say, for whoever may only know that there are some. A setting that is not named
+/// here is left out.
+pub fn VaultSettings.hidden(v: VaultSettings) -> VaultSettings {
+    VaultSettings {
+        used: v.used, secret: v.secret, path: said(v.path), newer: said(v.newer), address: said(v.address), space: said(v.space)
+        token_file: said(v.token_file), ca: said(v.ca), user_key: said(v.user_key), password_key: said(v.password_key)
+    }
+}
+
+priv fn said(setting: str) -> str { if setting == "" { "" } else { "a setting of the person" } }
+
+/// Takes out what somebody pasted a token of Vault into, since it would be saved.
+pub fn VaultSettings.drop_tokens(mut v: VaultSettings) needs { bloodql.db.Engines } {
+    if is_vault_token(v.path) { v.path = "" }
+    if is_vault_token(v.newer) { v.newer = "" }
+    if is_vault_token(v.address) { v.address = "" }
+    if is_vault_token(v.space) { v.space = "" }
+    if is_vault_token(v.token_file) { v.token_file = "" }
+    if is_vault_token(v.ca) { v.ca = "" }
+    if is_vault_token(v.user_key) { v.user_key = "" }
+    if is_vault_token(v.password_key) { v.password_key = "" }
+}
+
+/// The settings as they go to the client of Vault, in one list whose order `vault_ask_of` in `engines/vault.c` reads.
+pub fn VaultSettings.asked(v: VaultSettings) -> bloodql.db.Statement {
+    // 3 is a type that only a newer version knows, so Vault is not asked.
+    let kind: u32 = if v.newer != "" { 3 } else { match v.secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }
+    bloodql.db.Statement { sql: v.path.clone(), values: [.Some(v.address.clone()), .Some(v.space.clone()), .Some(v.token_file.clone()), .Some("$kind"),
+                                                          .Some(v.ca.clone()), .Some(v.user_key.clone()), .Some(v.password_key.clone())] }
+}
+
 @derive(Eq)
 pub struct Connection {
     pub id: str = ""
@@ -108,19 +187,7 @@ pub struct Connection {
     pub server_name: str = ""
     /// A command that prints the password, and SQL that runs in every session before anything else.
     pub password_from: str = ""
-    /// Whether the login comes from Vault, and how to ask for it. Only settings, never a token or anything Vault gave.
-    pub from_vault: bool = false
-    pub vault_path: str = ""
-    pub vault_secret: VaultSecret = .DynamicRole
-    /// A type that only a newer version knows, as it was saved. It is written back as it is, and nothing is read with it.
-    pub vault_newer: str = ""
-    pub vault_address: str = ""
-    pub vault_namespace: str = ""
-    pub vault_token_file: str = ""
-    /// The CA file for Vault's certificate, in place of `VAULT_CACERT`, and the keys of a KV secret that hold the login.
-    pub vault_ca: str = ""
-    pub vault_user_key: str = ""
-    pub vault_password_key: str = ""
+    pub vault: VaultSettings = VaultSettings {}
     pub begins: str = ""
     /// After how many seconds reading is stopped, and after how many minutes without work it disconnects. Zero is never.
     pub stop_after: u64 = 0
@@ -135,26 +202,17 @@ pub struct Connection {
 }
 
 /// Where the login comes from. Password and Command follow from `password_from`, so the two cannot disagree.
-pub fn Connection.sign_in(c: Connection) -> SignIn { if c.from_vault { .Vault } else if c.password_from != "" { .Command } else { .Password } }
+pub fn Connection.sign_in(c: Connection) -> SignIn { if c.vault.used { .Vault } else if c.password_from != "" { .Command } else { .Password } }
 
 /// Whether it has any setting of Vault, also one that is not in use.
-pub fn Connection.has_vault(c: Connection) -> bool { c.from_vault || c.vault_secret != .DynamicRole || c.vault_newer != "" || c.vault_path != "" || c.vault_address != "" || c.vault_namespace != "" || c.vault_token_file != "" || c.vault_ca != "" || c.vault_user_key != "" || c.vault_password_key != "" }
+pub fn Connection.has_vault(c: Connection) -> bool { c.vault != VaultSettings {} }
 
 /// Takes every setting of Vault out, so that it signs in with a password. BloodQL sends the Vault token of a person to the
 /// address in these settings, so they never come from somebody else.
 pub fn Connection.leave_vault(mut c: Connection) {
     // Vault named whoever signed in.
-    if c.from_vault { c.user = "" }
-    c.from_vault = false
-    c.vault_path = ""
-    c.vault_secret = .DynamicRole
-    c.vault_newer = ""
-    c.vault_address = ""
-    c.vault_namespace = ""
-    c.vault_token_file = ""
-    c.vault_ca = ""
-    c.vault_user_key = ""
-    c.vault_password_key = ""
+    if c.vault.used { c.user = "" }
+    c.vault = VaultSettings {}
 }
 
 /// Whether somebody pasted a token of Vault where something else goes. It would be saved and said in messages.
@@ -224,8 +282,7 @@ pub fn Connection.open_holding(c: Connection, password: str, holder: str) -> u64
     if c.kind != .Sqlite { for (what, text) in [(0u32, c.proxy.clone()), (1u32, c.proxy_command.clone()), (2u32, c.server_name.clone())] { bloodql.db.Engines.way(session, what, text) } }
     if c.ssh != "" { for (what, text) in [(5u32, c.ssh_jump.clone()), (6u32, c.ssh_agent.clone())] { bloodql.db.Engines.way(session, what, text) } }
     if vault {
-        let more = bloodql.db.VaultMore { ca: c.vault_ca.clone(), user_key: c.vault_user_key.clone(), password_key: c.vault_password_key.clone(), newer: c.vault_newer != "" }
-        bloodql.db.vault_from(session, holder, c.vault_path, c.vault_secret, c.vault_address, c.vault_namespace, c.vault_token_file, more)
+        bloodql.db.vault_from(session, holder, c.vault)
     }
     else if c.password_from != "" && c.kind != .Sqlite { bloodql.db.Engines.password_from(session, c.password_from) }
     let first: Vec<bloodql.db.Statement> = []
@@ -278,7 +335,7 @@ pub fn Connection.target(c: Connection) -> str {
     push_pair(mut out, "port", port)
     push_pair(mut out, "dbname", if c.database == "" { first_database(c.kind) } else { c.database })
     // Vault says who signs in.
-    if !c.from_vault { push_pair(mut out, "user", c.user) }
+    if !c.vault.used { push_pair(mut out, "user", c.user) }
     push_pair(mut out, "connect_timeout", "10")
     push_pair(mut out, "sslmode", match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" })
     // Without a file of its own, a full check uses the certificates this computer trusts.
@@ -307,9 +364,9 @@ pub fn Connection.place(c: Connection) -> str {
 pub fn Connection.problem(c: Connection) -> Option<str> needs { bloodql.db.Engines } {
     if bloodql.rules.problem(c.rules) is .Some(why) { return .Some(why.clone()) }
     if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
-    if c.from_vault && is_vault_token(c.vault_token_file) { return .Some("The token file is the path of the file with the token. Do not write the token itself.") }
-    if c.from_vault && (is_vault_token(c.vault_ca) || is_vault_token(c.vault_user_key) || is_vault_token(c.vault_password_key)) { return .Some("The CA certificate is a path and a key is a name. Do not write a token of Vault there.") }
-    if c.from_vault && (is_vault_token(c.vault_path) || is_vault_token(c.vault_address) || is_vault_token(c.vault_namespace)) { return .Some("The secret path, the address and the namespace take no token. The token stays in its file, under Token file.") }
+    if c.vault.used && is_vault_token(c.vault.token_file) { return .Some("The token file is the path of the file with the token. Do not write the token itself.") }
+    if c.vault.used && (is_vault_token(c.vault.ca) || is_vault_token(c.vault.user_key) || is_vault_token(c.vault.password_key)) { return .Some("The CA certificate is a path and a key is a name. Do not write a token of Vault there.") }
+    if c.vault.used && (is_vault_token(c.vault.path) || is_vault_token(c.vault.address) || is_vault_token(c.vault.space)) { return .Some("The secret path, the address and the namespace take no token. The token stays in its file, under Token file.") }
     if c.port != "" {
         let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
         if port == 0 || port > 65535 { return .Some("The port is a number from 1 to 65535.") }
@@ -431,7 +488,7 @@ pub fn Connection.link(c: Connection) -> str {
         return far
     }
     let out = match c.kind { .MySql => "mysql://", .ClickHouse => "clickhouse://", _ => "postgres://" }
-    if c.user != "" && !c.from_vault { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
+    if c.user != "" && !c.vault.used { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
     let host = if c.host == "" { "localhost" } else { c.host.clone() }
     if std.text.starts_with(host, "/") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
     if c.port != "" { out.push(":${c.port}") }
@@ -511,7 +568,7 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "port", c.port)
         push_line(mut out, "database", c.database)
         // The user of a login from Vault changes and is never saved.
-        if !c.from_vault { push_line(mut out, "user", c.user) }
+        if !c.vault.used { push_line(mut out, "user", c.user) }
         if c.kind != .Sqlite { push_line(mut out, "encryption", match c.tls { .Off => "off", .Required => "required", .CheckCertificate => "check-certificate", .Full => "full" }) }
         push_line(mut out, "ca", c.ca)
         push_line(mut out, "certificate", c.certificate)
@@ -524,17 +581,7 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "proxy_command", c.proxy_command)
         push_line(mut out, "server_name", c.server_name)
         push_line(mut out, "password_from", c.password_from)
-        // The other two sources are not written, so that older files stay as they are.
-        if c.from_vault { push_line(mut out, "sign_in", "vault") }
-        push_line(mut out, "vault_path", c.vault_path)
-        if c.vault_newer != "" { push_line(mut out, "vault_type", c.vault_newer) }
-        else if c.from_vault || c.vault_secret != .DynamicRole { push_line(mut out, "vault_type", match c.vault_secret { .DynamicRole => "dynamic-role", .StaticRole => "static-role", .Kv => "kv" }) }
-        push_line(mut out, "vault_address", c.vault_address)
-        push_line(mut out, "vault_namespace", c.vault_namespace)
-        push_line(mut out, "vault_token_file", c.vault_token_file)
-        push_line(mut out, "vault_ca", c.vault_ca)
-        push_line(mut out, "vault_username_key", c.vault_user_key)
-        push_line(mut out, "vault_password_key", c.vault_password_key)
+        c.vault.write(mut out)
         push_line(mut out, "begins_with", c.begins)
         if c.stop_after != 0 { out.push("stop_after = ${c.stop_after}\n") }
         if c.rest_after != 0 { out.push("rest_after = ${c.rest_after}\n") }
@@ -603,17 +650,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             server_name: item.get_str("server_name") ?? ""
             password_from: item.get_str("password_from") ?? ""
             // Anything but Vault is told by `password_from`, as in files from before there was a choice.
-            from_vault: (item.get_str("sign_in") ?? "") == "vault"
-            vault_path: item.get_str("vault_path") ?? ""
-            // `kv-v1` is from when KV version 1 was a type of its own.
-            vault_secret: match item.get_str("vault_type") ?? "" { "static-role" => .StaticRole, "kv" => .Kv, "kv-v1" => .Kv, _ => .DynamicRole }
-            vault_newer: { let word = item.get_str("vault_type") ?? ""; if word == "" || word == "dynamic-role" || word == "static-role" || word == "kv" || word == "kv-v1" { "" } else { word.clone() } }
-            vault_address: item.get_str("vault_address") ?? ""
-            vault_namespace: item.get_str("vault_namespace") ?? ""
-            vault_token_file: item.get_str("vault_token_file") ?? ""
-            vault_ca: item.get_str("vault_ca") ?? ""
-            vault_user_key: item.get_str("vault_username_key") ?? ""
-            vault_password_key: item.get_str("vault_password_key") ?? ""
+            vault: vault_read(item)
             begins: item.get_str("begins_with") ?? ""
             stop_after: std.num.min<u64>(std.num.max<i64>(item.get_int("stop_after") ?? 0, 0).to_u64(), 86_400)
             rest_after: std.num.min<u64>(std.num.max<i64>(item.get_int("rest_after") ?? 0, 0).to_u64(), 1_440)
@@ -694,11 +731,11 @@ test "GUARD-03 the settings of a level are kept, and anything unclear is the saf
 test "CONN-32 each sign-in source comes back the same" {
     let password = Connection { id: "p", name: "Shop" }
     let command = Connection { id: "c", name: "Shop", password_from: "op read \"op://Work/shop\"" }
-    let vault = Connection { id: "v", name: "Shop", from_vault: true, vault_path: "database/creds/shop", vault_address: "https://vault.example.com:8200", vault_namespace: "team/shop", vault_token_file: "~/.vault-token" }
+    let vault = Connection { id: "v", name: "Shop", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop", address: "https://vault.example.com:8200", space: "team/shop", token_file: "~/.vault-token" } }
     assert password.sign_in() == .Password && command.sign_in() == .Command && vault.sign_in() == .Vault
     for secret in [VaultSecret.DynamicRole, .StaticRole, .Kv] {
         let one = vault.clone()
-        one.vault_secret = secret
+        one.vault.secret = secret
         let back = read_all(write_all([password.clone(), command.clone(), one.clone()])) catch { _ => { assert false; return } }
         assert back.len() == 3 && back[0] == password && back[1] == command && back[2] == one
         assert back[0].sign_in() == .Password && back[1].sign_in() == .Command && back[2].sign_in() == .Vault
@@ -708,7 +745,7 @@ test "CONN-32 each sign-in source comes back the same" {
 test "VAULT-40 a connection saved as KV loads and is written as it was" {
     let text = "[[connection]]\nname = \"a\"\nsign_in = \"vault\"\nvault_path = \"secret/data/shop\"\nvault_type = \"kv\"\n"
     let old = read_all(text) catch { _ => { assert false; return } }
-    assert old.len() == 1 && old[0].vault_secret == .Kv && old[0].vault_ca == "" && old[0].vault_user_key == "" && old[0].vault_password_key == ""
+    assert old.len() == 1 && old[0].vault.secret == .Kv && old[0].vault.ca == "" && old[0].vault.user_key == "" && old[0].vault.password_key == ""
     let written = write_all(old)
     assert std.text.contains(written, "vault_type = \"kv\"\n")
     for one in ["kv-v1", "vault_ca", "vault_username_key", "vault_password_key"] { assert !std.text.contains(written, one) }
@@ -717,22 +754,22 @@ test "VAULT-40 a connection saved as KV loads and is written as it was" {
 test "VAULT-40 a connection saved as KV version 1 loads as KV and is written as KV" {
     let text = "[[connection]]\nname = \"a\"\nsign_in = \"vault\"\nvault_path = \"kv1/shop\"\nvault_type = \"kv-v1\"\n"
     let old = read_all(text) catch { _ => { assert false; return } }
-    assert old.len() == 1 && old[0].vault_secret == .Kv && old[0].vault_path == "kv1/shop"
+    assert old.len() == 1 && old[0].vault.secret == .Kv && old[0].vault.path == "kv1/shop"
     let written = write_all(old)
     assert std.text.contains(written, "vault_type = \"kv\"\n") && !std.text.contains(written, "kv-v1")
 }
 
 test "VAULT-40 the CA certificate and the key names come back as they were saved" {
-    let c = Connection { id: "v", name: "Shop", from_vault: true, vault_path: "kv1/shop", vault_secret: .Kv, vault_ca: "~/vault-ca.pem", vault_user_key: "db_user", vault_password_key: "db_pass" }
+    let c = Connection { id: "v", name: "Shop", vault: bloodql.connection.VaultSettings { used: true, path: "kv1/shop", secret: .Kv, ca: "~/vault-ca.pem", user_key: "db_user", password_key: "db_pass" } }
     let written = write_all([c.clone()])
     for one in ["vault_type = \"kv\"", "vault_ca", "vault_username_key", "vault_password_key"] { assert std.text.contains(written, one) }
     let back = read_all(written) catch { _ => { assert false; return } }
     assert back.len() == 1 && back[0] == c && c.has_vault()
     let left = c.clone()
     left.leave_vault()
-    assert !left.has_vault() && left.vault_ca == "" && left.vault_user_key == "" && left.vault_password_key == ""
+    assert !left.has_vault() && left.vault.ca == "" && left.vault.user_key == "" && left.vault.password_key == ""
     // Each of them alone already counts as a setting of Vault.
-    for one in [Connection { vault_ca: "/ca.pem" }, Connection { vault_user_key: "u" }, Connection { vault_password_key: "p" }] { assert one.has_vault() }
+    for one in [Connection { vault: bloodql.connection.VaultSettings { ca: "/ca.pem" } }, Connection { vault: bloodql.connection.VaultSettings { user_key: "u" } }, Connection { vault: bloodql.connection.VaultSettings { password_key: "p" } }] { assert one.has_vault() }
 }
 
 test "CONN-32 a file from before sign-in sources loads as it did, and is written without them" {
@@ -745,7 +782,7 @@ test "CONN-32 a file from before sign-in sources loads as it did, and is written
 test "CONN-32 a sign-in source that is not understood is told by the command" {
     for value in ["\"Vault\"", "\"keychain\"", "\"\"", "3", "true", "[\"vault\"]", "\"password\"", "\"command\""] {
         let odd = read_all("[[connection]]\nname = \"a\"\nsign_in = $value\nvault_type = $value\n\n[[connection]]\nname = \"b\"\nsign_in = $value\npassword_from = \"echo hush\"\n") catch { _ => { assert false; return } }
-        assert odd.len() == 2 && odd[0].sign_in() == .Password && odd[1].sign_in() == .Command && odd[0].vault_secret == .DynamicRole
+        assert odd.len() == 2 && odd[0].sign_in() == .Password && odd[1].sign_in() == .Command && odd[0].vault.secret == .DynamicRole
     }
 }
 
@@ -891,8 +928,21 @@ test "VAULT-75 a type that only a newer version knows is kept and written back a
     let text = "[[connection]]\nname = \"a\"\nsign_in = \"vault\"\nvault_path = \"p\"\nvault_type = \"a-type-of-later\"\n"
     let list = read_all(text) catch { _ => { assert false; return } }
     assert std.text.contains(write_all(list), "vault_type = \"a-type-of-later\"\n")
-    assert list[0].from_vault && list[0].has_vault()
+    assert list[0].vault.used && list[0].has_vault()
     let left = list[0].clone()
     left.leave_vault()
     assert !left.has_vault() && !std.text.contains(write_all([left]), "vault_type")
+}
+
+test "VAULT-82 every setting of Vault is saved, hidden and taken out together" {
+    let all = Connection { id: "v", name: "Shop", vault: VaultSettings { used: true, path: "the/path", secret: .Kv, address: "https://the-address:8200", space: "the-space", token_file: "~/the-token-file",
+                                                                        ca: "~/the-ca.pem", user_key: "the-user-key", password_key: "the-password-key" } }
+    let back = read_all(write_all([all.clone()])) catch { _ => { assert false; return } }
+    assert back[0].vault == all.vault
+    let hidden = write_all([Connection { id: "v", name: "Shop", vault: all.vault.hidden() }])
+    for one in ["the/path", "the-address", "the-space", "the-token-file", "the-ca", "the-user-key", "the-password-key"] { assert !std.text.contains(hidden, one) }
+    assert std.text.contains(hidden, "sign_in = \"vault\"\n") && std.text.contains(hidden, "vault_type = \"kv\"\n")
+    let left = all.clone()
+    left.leave_vault()
+    assert left.vault == VaultSettings {} && !left.has_vault()
 }

@@ -98,12 +98,11 @@ typedef struct Request {
 
 typedef struct Session Session;
 
-// Where a session gets its login from Vault. `connection` is the name the login is held under, see `lease.h`, and the
-// rest is what `VaultAsk` in `vault.h` says.
+// Where a session gets its login from Vault. `connection` is the name the login is held under, see `lease.h`, and `ask`
+// has the settings as one statement, which `vault_ask_of` in `vault.h` reads.
 typedef struct {
-    char *connection, *path, *address, *namespace_, *token_file;
-    int kind;
-    char *cacert, *user_key, *password_key;
+    char *connection;
+    Request *ask;
 } VaultFrom;
 
 typedef struct {

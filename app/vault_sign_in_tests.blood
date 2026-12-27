@@ -9,8 +9,7 @@ priv const OWN_TICKET: u64 = 900_000
 
 /// A connection to the lab's PostgreSQL 17, the one its Vault makes users on.
 priv fn sign_shop(path: str, secret: bloodql.connection.VaultSecret, token_file: str) -> bloodql.connection.Connection {
-    bloodql.connection.Connection { id: "vaulted", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, from_vault: true,
-                                    vault_path: path.clone(), vault_secret: secret, vault_address: SIGN_VAULT, vault_token_file: token_file.clone() }
+    bloodql.connection.Connection { id: "vaulted", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, vault: bloodql.connection.VaultSettings { used: true, path: path.clone(), secret: secret, address: SIGN_VAULT, token_file: token_file.clone() } }
 }
 
 /// The app says which window is at work before every message. A test is the one window there is.
@@ -73,7 +72,7 @@ priv fn sign_told(name: str) -> str needs { std.sys.Env } {
 priv fn sign_note(c: bloodql.connection.Connection) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let s = bloodql.db.vault_asker()
     defer bloodql.db.Engines.close(s)
-    assert bloodql.db.vault_login(s, 1, c.id, c.vault_path, c.vault_secret, c.vault_address, "", c.vault_token_file)
+    assert bloodql.db.vault_login(s, 1, c.id, c.vault.path, c.vault.secret, c.vault.address, "", c.vault.token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)
     defer bloodql.db.Engines.free(r.handle)
     let password = bloodql.db.cell(r.handle, 0, 1) ?? ""
@@ -111,7 +110,7 @@ test "VAULT-25 a failure of Vault has its name and no secret, and nothing asks f
         // Port 1 has nothing listening on it, and the database is never asked.
         for (address, file, name) in [("http://127.0.0.1:1", token.clone(), "vault-unreachable"), ("http://127.0.0.1:1", "$dir/none", "vault-token-file")] {
             let c = sign_shop(SIGN_ROLE, .DynamicRole, file)
-            c.vault_address = address.clone()
+            c.vault.address = address.clone()
             let session = c.open("a-password-that-is-not-used")
             defer bloodql.db.Engines.close(session)
             let (value, code, why) = sign_answer(session, 1, "select 1")
@@ -138,10 +137,10 @@ test "VAULT-32 a token written where its file goes is not saved and not repeated
         assert !ready(mut f) && !std.text.contains(f.said, pasted) && std.text.contains(f.said, "path of the file")
         // The field is out of sight after another way was chosen, so it is emptied.
         choose(mut f, .SignIn, 0)
-        assert ready(mut f) && f.c.vault_token_file == ""
+        assert ready(mut f) && f.c.vault.token_file == ""
         // From a file that somebody wrote by hand it still reaches the client, which does not say it either.
         let c = sign_shop(SIGN_ROLE, .DynamicRole, pasted)
-        c.vault_address = "http://127.0.0.1:1"
+        c.vault.address = "http://127.0.0.1:1"
         let session = c.open("")
         defer bloodql.db.Engines.close(session)
         let (value, code, why) = sign_answer(session, 1, "select 1")
@@ -207,7 +206,7 @@ test "VAULT-24 a saved connection has no user, password or token, after connecti
         change_form(mut s) { mut f =>
             f.c = sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN"))
             f.c.id = ""
-            f.c.from_vault = false
+            f.c.vault.used = false
             fill(mut f, .User, "typed-before")
             fill(mut f, .Password, "typed-password")
             choose(mut f, .SignIn, 2)
@@ -310,7 +309,7 @@ test "VAULT-32 no message of the window has the token or a password" {
                                       ("database/creds/echo-400", .DynamicRole, false), ("database/creds/echo-403", .DynamicRole, false),
                                       ("database/creds/echo-404", .DynamicRole, false), ("database/creds/echo-500", .DynamicRole, false), ("secret/data/refused", .Kv, false)] {
             let c = sign_shop(path, secret, token.clone())
-            c.vault_address = vault.clone()
+            c.vault.address = vault.clone()
             let s = State { folder: folder.clone(), saves: folder.clone() }
             s.connections = [c.clone()]
             enter(mut s, c.clone(), "")
@@ -419,7 +418,7 @@ test "VAULT-34 a failure of Vault stops the test at the Vault step and Sign in i
         ]
         for (name, path, secret, address, file) in cases {
             let c = sign_shop(path, secret, file)
-            c.vault_address = address.clone()
+            c.vault.address = address.clone()
             c.port = port.clone()
             let got = sign_tried(c, "", dir)
             // For a KV secret the hint comes after the names of the keys that were not there.
@@ -464,8 +463,8 @@ test "VAULT-36 a test against a Vault that is cut off stops at the Vault step" {
 /// A KV secret of the lab, with the names of its keys.
 priv fn sign_kv(path: str, user_key: str, password_key: str, token_file: str) -> bloodql.connection.Connection {
     let c = sign_shop(path, .Kv, token_file)
-    c.vault_user_key = user_key.clone()
-    c.vault_password_key = password_key.clone()
+    c.vault.user_key = user_key.clone()
+    c.vault.password_key = password_key.clone()
     c
 }
 
@@ -502,8 +501,8 @@ test "VAULT-44 a test of a KV secret without a named key says which one, and tri
 /// A connection to the lab's Vault by way of HTTPS, with a certificate that was made for this run only.
 priv fn sign_tls(ca: str) -> bloodql.connection.Connection needs { std.sys.Env } {
     let c = sign_shop(SIGN_ROLE, .DynamicRole, sign_told("BLOODQL_SIGN_TOKEN"))
-    c.vault_address = sign_told("BLOODQL_SIGN_TLS")
-    c.vault_ca = ca.clone()
+    c.vault.address = sign_told("BLOODQL_SIGN_TLS")
+    c.vault.ca = ca.clone()
     c
 }
 

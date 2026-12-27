@@ -1089,14 +1089,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             if c.password_from != "" { c.password_from = "a command of the person" }
             if c.proxy_command != "" { c.proxy_command = "a command of the person" }
             // Where Vault is and what is read there is the person's own, like a command. That it signs in with Vault is said.
-            if c.vault_path != "" { c.vault_path = "a setting of the person" }
-            if c.vault_newer != "" { c.vault_newer = "a setting of the person" }
-            if c.vault_address != "" { c.vault_address = "a setting of the person" }
-            if c.vault_namespace != "" { c.vault_namespace = "a setting of the person" }
-            if c.vault_token_file != "" { c.vault_token_file = "a setting of the person" }
-            if c.vault_ca != "" { c.vault_ca = "a setting of the person" }
-            if c.vault_user_key != "" { c.vault_user_key = "a setting of the person" }
-            if c.vault_password_key != "" { c.vault_password_key = "a setting of the person" }
+            c.vault = c.vault.hidden()
             // Somebody may have written a key right into the SQL.
             c.begins = bloodql.rules.without_text(c.begins, c.kind)
             for i in 0..c.rules.len() { c.rules[i].with = bloodql.rules.without_text(c.rules[i].with, c.kind) }

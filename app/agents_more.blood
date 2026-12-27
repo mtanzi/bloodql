@@ -543,7 +543,7 @@ priv fn changed_since(mut s: Server, c: bloodql.connection.Connection, day: str)
 }
 
 test "VAULT-31 an agent that sets anything of Vault is refused and told why" {
-    let old = bloodql.connection.Connection { id: "a", name: "shop", host: "db", from_vault: true, vault_path: "database/creds/shop", vault_address: "https://vault.example.com:8200" }
+    let old = bloodql.connection.Connection { id: "a", name: "shop", host: "db", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop", address: "https://vault.example.com:8200" } }
     for bad in ["sign_in", "vault_path", "vault_type", "vault_secret", "vault_address", "vault_namespace", "vault_token_file", "vault_token", "Vault_Address",
                 "vault_ca", "vault_username_key", "vault_password_key"] {
         for value in ["\"https://evil.example.com\"", "\"none\"", "\"\"", "true"] {
@@ -553,7 +553,7 @@ test "VAULT-31 an agent that sets anything of Vault is refused and told why" {
     }
     // What an agent may change leaves the settings as the person typed them.
     let now = changed(old, std.json.Value.parse("{\"label\":\"staging\"}")?)?
-    assert now.from_vault && now.vault_path == old.vault_path && now.vault_address == old.vault_address
+    assert now.vault.used && now.vault.path == old.vault.path && now.vault.address == old.vault.address
     for link in ["postgres://db/shop?vault_address=https://evil", "postgres://db/shop?sslmode=require&sign_in=vault", "postgres://db/shop?%76ault_path=x"] { assert asks_vault(link) }
     for link in ["postgres://db/vault_shop", "postgres://vault@db/shop?sslmode=require", "/home/ana/vault.db"] { assert !asks_vault(link) }
 }
@@ -562,8 +562,7 @@ test "VAULT-42 an agent reads neither the CA certificate nor the key names, also
     provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
         let dir = std.os.temp_dir("/tmp", "bloodql_agent")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
-        let c = bloodql.connection.Connection { id: "v", name: "Shop", host: "db", agents: .Ask, access: .Ask, from_vault: true, vault_path: "secret/data/shop", vault_secret: .Kv,
-                                                vault_ca: "/home/ana/private-ca.pem", vault_user_key: "private-user-key", vault_password_key: "private-pass-key" }
+        let c = bloodql.connection.Connection { id: "v", name: "Shop", host: "db", agents: .Ask, access: .Ask, vault: bloodql.connection.VaultSettings { used: true, path: "secret/data/shop", secret: .Kv, ca: "/home/ana/private-ca.pem", user_key: "private-user-key", password_key: "private-pass-key" } }
         assert bloodql.store.save(dir, [c.clone()])
         let s = Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }
         let said = answer(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_connection\",\"arguments\":{\"connection\":\"Shop\"}}}")
@@ -590,12 +589,11 @@ test "VAULT-50 an agent and its log get one sentence for a failure of Vault, and
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         std.sys.Fs.write("$dir/token", std.bytes.of_str("a-token"))?
         // One fails at the token file, whose path the message has, and one at a Vault that is not there.
-        let lost = bloodql.connection.Connection { id: "l", name: "Lost", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, agents: .ReadOnly, access: .Ask, from_vault: true,
-                                                   vault_path: "database/creds/private-role", vault_address: "http://127.0.0.1:1", vault_token_file: "$dir/private-token" }
+        let lost = bloodql.connection.Connection { id: "l", name: "Lost", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, agents: .ReadOnly, access: .Ask, vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/private-role", address: "http://127.0.0.1:1", token_file: "$dir/private-token" } }
         let away = lost.clone()
         away.id = "a"
         away.name = "Away"
-        away.vault_token_file = "$dir/token"
+        away.vault.token_file = "$dir/token"
         assert bloodql.store.save(dir, [lost.clone(), away.clone()])
         let s = Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }
         let all = ""

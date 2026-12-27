@@ -11,8 +11,7 @@ priv const SHARE_TICKET: u64 = 700_000
 /// A connection to the lab's PostgreSQL 17, with a login that lasts a minute unless the path says otherwise. Every test
 /// has ids of its own, so none of them shares a login with another.
 priv fn share_shop(id: str, path: str, address: str, token_file: str) -> bloodql.connection.Connection {
-    bloodql.connection.Connection { id: id.clone(), name: id.clone(), host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, from_vault: true,
-                                    vault_path: path.clone(), vault_address: address.clone(), vault_token_file: token_file.clone() }
+    bloodql.connection.Connection { id: id.clone(), name: id.clone(), host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, vault: bloodql.connection.VaultSettings { used: true, path: path.clone(), address: address.clone(), token_file: token_file.clone() } }
 }
 
 priv fn share_told(name: str) -> str needs { std.sys.Env } {

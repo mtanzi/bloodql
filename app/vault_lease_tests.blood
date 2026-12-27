@@ -291,8 +291,7 @@ test "VAULT-19 disconnecting, changing and removing a connection take the databa
         let dir = std.os.temp_dir("/tmp", "bloodql-lease")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         bloodql.db.Engines.window(1)
-        let shop = bloodql.connection.Connection { id: "left", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, from_vault: true,
-                                                   vault_path: SHOP_ROLE, vault_address: LEASE_VAULT, vault_token_file: token.clone() }
+        let shop = bloodql.connection.Connection { id: "left", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", tls: .Off, vault: bloodql.connection.VaultSettings { used: true, path: SHOP_ROLE, address: LEASE_VAULT, token_file: token.clone() } }
         let left = lease_take("left", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
         let s = State { folder: dir.clone() }
         s.current = .Some(shop.clone())
@@ -388,11 +387,10 @@ test "VAULT-22 no token and no password is in any file the app saves" {
         let token = lease_told("BLOODQL_LEASE_TOKEN")
         // The script gives this folder to the app and searches all of it afterwards.
         let folder = lease_told("BLOODQL_LEASE_FOLDER")
-        let c = bloodql.connection.Connection { id: "saved", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", from_vault: true,
-                                                vault_path: SHOP_ROLE, vault_address: LEASE_VAULT, vault_token_file: token.clone(), tls: .Off }
+        let c = bloodql.connection.Connection { id: "saved", name: "Shop", host: "127.0.0.1", port: "56417", database: "shop", vault: bloodql.connection.VaultSettings { used: true, path: SHOP_ROLE, address: LEASE_VAULT, token_file: token.clone() }, tls: .Off }
         assert bloodql.store.save(folder, [c.clone()])
         assert bloodql.settings.save(folder, bloodql.settings.load(folder))
-        let got = lease_take(c.id, c.vault_path, c.vault_secret, c.vault_address, c.vault_token_file)
+        let got = lease_take(c.id, c.vault.path, c.vault.secret, c.vault.address, c.vault.token_file)
         assert got.why == "" && lease_lets_in(got.user, got.password) == got.user
         let s = State { folder: folder.clone() }
         s.connections = [c.clone()]

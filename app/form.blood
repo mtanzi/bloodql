@@ -60,12 +60,12 @@ fn leads_away(s: State, f: Form) -> bool {
 /// Whether the saved connection of the form signs in with Vault and an agent leads it somewhere else.
 fn leads_vault_away(s: State, f: Form) -> bool {
     let .Some(i) = f.saved else { return false }
-    leads_away(s, f) && s.connections[i].from_vault
+    leads_away(s, f) && s.connections[i].vault.used
 }
 
 /// A login from Vault goes to another server only when a person switches Vault on for it, so what an agent leads there
 /// opens with a password. The settings of Vault stay, so switching back is one click.
-fn without_vault(s: State, mut f: Form) { if leads_vault_away(s, f) { f.c.from_vault = false } }
+fn without_vault(s: State, mut f: Form) { if leads_vault_away(s, f) { f.c.vault.used = false } }
 
 priv fn tls_rank(t: bloodql.connection.Tls) -> u64 { match t { .Off => 0, .Required => 1, .CheckCertificate => 2, .Full => 3 } }
 
@@ -194,13 +194,13 @@ fn fill(mut f: Form, slot: Slot, text: str) {
             f.signing = .Some(.Command)
             f.c.password_from = text.clone()
         }
-        .VaultPath => f.c.vault_path = move clean
-        .VaultAddress => f.c.vault_address = move clean
-        .VaultNamespace => f.c.vault_namespace = move clean
-        .VaultTokenFile => f.c.vault_token_file = move clean
-        .VaultCa => f.c.vault_ca = move clean
-        .VaultUserKey => f.c.vault_user_key = move clean
-        .VaultPasswordKey => f.c.vault_password_key = move clean
+        .VaultPath => f.c.vault.path = move clean
+        .VaultAddress => f.c.vault.address = move clean
+        .VaultNamespace => f.c.vault.space = move clean
+        .VaultTokenFile => f.c.vault.token_file = move clean
+        .VaultCa => f.c.vault.ca = move clean
+        .VaultUserKey => f.c.vault.user_key = move clean
+        .VaultPasswordKey => f.c.vault.password_key = move clean
         .Begins => f.c.begins = text.clone()
         .Ca => f.c.ca = move clean
         .Certificate => f.c.certificate = move clean
@@ -277,11 +277,11 @@ fn choose(mut f: Form, what: Choice, at: u64) {
         .SignIn => {
             let way: bloodql.connection.SignIn = match at { 0 => .Password, 1 => .Command, _ => .Vault }
             f.signing = .Some(way)
-            f.c.from_vault = way == .Vault
+            f.c.vault.used = way == .Vault
             // Only Vault is stored as the source, and a command is what makes it Command. So leaving Command drops the command.
             if way != .Command { f.c.password_from = "" }
         }
-        .VaultType => { f.c.vault_newer = ""; f.c.vault_secret = match at { 0 => .DynamicRole, 1 => .StaticRole, _ => .Kv } }
+        .VaultType => { f.c.vault.newer = ""; f.c.vault.secret = match at { 0 => .DynamicRole, 1 => .StaticRole, _ => .Kv } }
         .Access => f.c.access = if at == 0 { .ReadOnly } else if at == 1 { .Name } else { .Ask }
         .Level => f.c.guard(match at { 0 => .Open, 1 => .Careful, _ => .Paranoid })
         .Terminal => f.c.terminal = at == 1
@@ -334,17 +334,10 @@ fn ready(mut f: Form) -> bool needs { bloodql.db.Engines } {
         return false
     }
     // A file has no login, whatever was chosen before the engine was.
-    if f.c.kind == .Sqlite { f.signing = .None; f.c.from_vault = false; f.c.password_from = "" }
+    if f.c.kind == .Sqlite { f.signing = .None; f.c.vault.used = false; f.c.password_from = "" }
     // A token pasted into a field of Vault is not kept, also after another way to sign in was chosen.
-    if bloodql.connection.is_vault_token(f.c.vault_path) { f.c.vault_path = "" }
-    if bloodql.connection.is_vault_token(f.c.vault_address) { f.c.vault_address = "" }
-    if bloodql.connection.is_vault_token(f.c.vault_namespace) { f.c.vault_namespace = "" }
-    if bloodql.connection.is_vault_token(f.c.vault_token_file) { f.c.vault_token_file = "" }
-    if bloodql.connection.is_vault_token(f.c.vault_ca) { f.c.vault_ca = "" }
-    if bloodql.connection.is_vault_token(f.c.vault_user_key) { f.c.vault_user_key = "" }
-    if bloodql.connection.is_vault_token(f.c.vault_password_key) { f.c.vault_password_key = "" }
-    if bloodql.connection.is_vault_token(f.c.vault_newer) { f.c.vault_newer = "" }
-    if f.signs() == .Vault && std.text.trim(f.c.vault_path) == "" {
+    f.c.vault.drop_tokens()
+    if f.signs() == .Vault && std.text.trim(f.c.vault.path) == "" {
         f.said = "Fill in the secret path, or choose Password."
         f.good = false
         f.page = .Server
@@ -560,7 +553,8 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
 fn same_server(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> bool {
     a.id == b.id && a.kind == b.kind && a.target() == b.target() && a.ssh == b.ssh && a.ssh_key == b.ssh_key && a.ssh_jump == b.ssh_jump && a.ssh_agent == b.ssh_agent
         && a.proxy == b.proxy && a.proxy_command == b.proxy_command && a.server_name == b.server_name
-        && a.password_from == b.password_from && a.from_vault == b.from_vault && a.vault_path == b.vault_path && a.vault_secret == b.vault_secret && a.vault_newer == b.vault_newer && a.vault_address == b.vault_address && a.vault_namespace == b.vault_namespace && a.vault_token_file == b.vault_token_file && a.vault_ca == b.vault_ca && a.vault_user_key == b.vault_user_key && a.vault_password_key == b.vault_password_key && a.begins == b.begins && a.stop_after == b.stop_after && a.rest_after == b.rest_after && a.single == b.single
+        && a.password_from == b.password_from && a.vault == b.vault
+        && a.begins == b.begins && a.stop_after == b.stop_after && a.rest_after == b.rest_after && a.single == b.single
         // What runs after connecting may change something only where changes are allowed.
         && (a.begins == "" || (a.access == .ReadOnly) == (b.access == .ReadOnly))
 }
@@ -639,20 +633,20 @@ priv fn sign_in_fields(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View
     let way = f.signs()
     choice_row(mut v, t, "sign-in", "Sign in with", ["Password", "Command", "Vault"], match way { .Password => 0, .Command => 1, .Vault => 2 }, .SignIn)
     if way == .Vault {
-        entry(mut v, t, "vault-path", "Secret path", "database/creds/shop", c.vault_path, .Fill, .VaultPath)
-        choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV"], if c.vault_newer != "" { 3 } else { match c.vault_secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }, .VaultType)
-        if takes_keys(c.vault_secret) {
+        entry(mut v, t, "vault-path", "Secret path", "database/creds/shop", c.vault.path, .Fill, .VaultPath)
+        choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV"], if c.vault.newer != "" { 3 } else { match c.vault.secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }, .VaultType)
+        if takes_keys(c.vault.secret) {
             v.row("vault-keys", ui.Box { gap: 12.0 }) { mut v =>
-                entry(mut v, t, "vault-user-key", "Username key", "username", c.vault_user_key, .Fill, .VaultUserKey)
-                entry(mut v, t, "vault-password-key", "Password key", "password", c.vault_password_key, .Fill, .VaultPasswordKey)
+                entry(mut v, t, "vault-user-key", "Username key", "username", c.vault.user_key, .Fill, .VaultUserKey)
+                entry(mut v, t, "vault-password-key", "Password key", "password", c.vault.password_key, .Fill, .VaultPasswordKey)
             }
         }
         v.row("vault", ui.Box { gap: 12.0 }) { mut v =>
-            entry(mut v, t, "vault-address", "Address", "https://vault.example.com:8200", c.vault_address, .Fill, .VaultAddress)
-            entry(mut v, t, "vault-namespace", "Namespace", "None", c.vault_namespace, fixed(130.0), .VaultNamespace)
-            entry(mut v, t, "vault-token-file", "Token file", "~/.vault-token", c.vault_token_file, fixed(170.0), .VaultTokenFile)
+            entry(mut v, t, "vault-address", "Address", "https://vault.example.com:8200", c.vault.address, .Fill, .VaultAddress)
+            entry(mut v, t, "vault-namespace", "Namespace", "None", c.vault.space, fixed(130.0), .VaultNamespace)
+            entry(mut v, t, "vault-token-file", "Token file", "~/.vault-token", c.vault.token_file, fixed(170.0), .VaultTokenFile)
         }
-        entry(mut v, t, "vault-ca", "CA certificate", "From VAULT_CACERT", c.vault_ca, .Fill, .VaultCa)
+        entry(mut v, t, "vault-ca", "CA certificate", "From VAULT_CACERT", c.vault.ca, .Fill, .VaultCa)
         return
     }
     v.row("who", ui.Box { gap: 12.0 }) { mut v =>
@@ -665,7 +659,7 @@ priv fn sign_in_fields(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View
 /// What stands below the buttons, which is how a test went or who prepared this.
 priv fn form_words(s: State, f: Form) -> str {
     if f.said != "" { return if f.good || f.steps.len() == 0 || f.advice == "" { f.said.clone() } else { "${f.said}\n${f.advice}" } }
-    if f.from is .Some(r) { "${r.agent} ${if f.saved is .Some(i) { "wants to change the ${changed_words(s.connections[i], f.c)}" } else { "prepared this" }}${if r.reason == "" { "." } else { ". ${r.reason}" }}${if leads_vault_away(s, f) { if f.c.from_vault { "" } else { " Sign in with is set to Password, because the login from Vault would go to another server now. Choose Vault again only if you trust that server." } } else if leads_away(s, f) && f.password == "" && f.c.kind != .Sqlite { " Type the password again, because it would go somewhere else now." } else { "" }}" } else { "" }
+    if f.from is .Some(r) { "${r.agent} ${if f.saved is .Some(i) { "wants to change the ${changed_words(s.connections[i], f.c)}" } else { "prepared this" }}${if r.reason == "" { "." } else { ". ${r.reason}" }}${if leads_vault_away(s, f) { if f.c.vault.used { "" } else { " Sign in with is set to Password, because the login from Vault would go to another server now. Choose Vault again only if you trust that server." } } else if leads_away(s, f) && f.password == "" && f.c.kind != .Sqlite { " Type the password again, because it would go somewhere else now." } else { "" }}" } else { "" }
 }
 
 fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
@@ -684,7 +678,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let login = f.page == .Server && c.kind != .Sqlite
     let roomy = std.num.max<f32>(std.num.min<f32>(426.0, v.vp().h - 230.0), 268.0)
     // A KV secret has a row more, for the names of its keys.
-    let vaulted = std.num.max<f32>(std.num.min<f32>(if takes_keys(c.vault_secret) { 562.0 } else { 494.0 }, v.vp().h - 230.0), 268.0)
+    let vaulted = std.num.max<f32>(std.num.min<f32>(if takes_keys(c.vault.secret) { 562.0 } else { 494.0 }, v.vp().h - 230.0), 268.0)
     let asked = if login { if f.signs() == .Vault { vaulted } else { std.num.min<f32>(326.0, roomy) } } else if f.page == .Safety { std.num.max<f32>(std.num.min<f32>((if f.c.hides { 490.0 } else { 384.0 }) + (if f.c.assistant != .Nothing { 114.0 } else { 48.0 }), v.vp().h - 230.0), 268.0) } else if f.page == .Session && c.kind != .Sqlite { std.num.max<f32>(std.num.min<f32>(318.0, v.vp().h - 230.0), 268.0) } else if f.page == .Server && c.kind == .Sqlite && f.goes() == .Ssh { 372.0 } else { 268.0 }
     // What a test says comes below the buttons, so nothing moves from under the pointer.
     let words = form_words(s, f)
@@ -939,9 +933,9 @@ test "CONN-33 each way to sign in shows its own fields" {
     fill(mut f, .PasswordFrom, "")
     assert f.signs() == .Command
     choose(mut f, .SignIn, 2)
-    assert f.signs() == .Vault && f.c.from_vault && on_screen(f) == "vault-address vault-namespace vault-token-file vault-path vault-ca"
+    assert f.signs() == .Vault && f.c.vault.used && on_screen(f) == "vault-address vault-namespace vault-token-file vault-path vault-ca"
     choose(mut f, .SignIn, 0)
-    assert f.signs() == .Password && !f.c.from_vault && on_screen(f) == "user password"
+    assert f.signs() == .Password && !f.c.vault.used && on_screen(f) == "user password"
 }
 
 test "CONN-33 a saved connection opens on its way to sign in, with what was typed" {
@@ -949,8 +943,8 @@ test "CONN-33 a saved connection opens on its way to sign in, with what was type
     assert command.signs() == .Command && command.c.password_from == "op read \"op://Work/shop\"" && on_screen(command) == "user command"
     let password = saved_as(bloodql.connection.Connection { id: "p", name: "Shop", user: "ana" })
     assert password.signs() == .Password && password.c.user == "ana"
-    let vault = saved_as(bloodql.connection.Connection { id: "v", name: "Shop", from_vault: true, vault_path: "database/creds/shop", vault_secret: .Kv })
-    assert vault.signs() == .Vault && vault.c.vault_path == "database/creds/shop" && vault.c.vault_secret == .Kv
+    let vault = saved_as(bloodql.connection.Connection { id: "v", name: "Shop", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop", secret: .Kv } })
+    assert vault.signs() == .Vault && vault.c.vault.path == "database/creds/shop" && vault.c.vault.secret == .Kv
 }
 
 test "CONN-33 switching keeps what the other ways need, except the command" {
@@ -967,11 +961,11 @@ test "CONN-33 switching keeps what the other ways need, except the command" {
     assert f.typed_password() == ""
     choose(mut f, .SignIn, 1)
     fill(mut f, .PasswordFrom, "id")
-    assert f.typed_password() == "" && !f.c.from_vault
+    assert f.typed_password() == "" && !f.c.vault.used
     choose(mut f, .SignIn, 0)
     assert f.c.password_from == "" && f.c.user == "ana" && f.typed_password() == "hush"
     choose(mut f, .SignIn, 2)
-    assert f.c.vault_path == "database/creds/shop" && f.c.vault_secret == .StaticRole && f.c.vault_address == "https://vault.example.com:8200" && f.c.vault_namespace == "team" && f.c.vault_token_file == "~/.vault-token"
+    assert f.c.vault.path == "database/creds/shop" && f.c.vault.secret == .StaticRole && f.c.vault.address == "https://vault.example.com:8200" && f.c.vault.space == "team" && f.c.vault.token_file == "~/.vault-token"
 }
 
 test "VAULT-41 only a KV secret shows the fields for its key names, and every type the CA certificate" {
@@ -982,23 +976,23 @@ test "VAULT-41 only a KV secret shows the fields for its key names, and every ty
         for (at, secret, more) in [(0u64, bloodql.connection.VaultSecret.DynamicRole, ""), (1, .StaticRole, ""),
                                    (2, .Kv, " vault-user-key vault-password-key")] {
             choose(mut f, .VaultType, at)
-            assert f.c.vault_secret == secret && on_screen(f) == "$always$more"
+            assert f.c.vault.secret == secret && on_screen(f) == "$always$more"
         }
         assert types_offered(f) == 3
         fill(mut f, .VaultPath, "kv1/shop")
         fill(mut f, .VaultUserKey, " db_user ")
         fill(mut f, .VaultPasswordKey, " db_pass ")
         fill(mut f, .VaultCa, " ~/vault-ca.pem ")
-        assert ready(mut f) && f.c.vault_user_key == "db_user" && f.c.vault_password_key == "db_pass" && f.c.vault_ca == "~/vault-ca.pem"
+        assert ready(mut f) && f.c.vault.user_key == "db_user" && f.c.vault.password_key == "db_pass" && f.c.vault.ca == "~/vault-ca.pem"
         let again = saved_as(f.c.clone())
-        assert again.c.vault_secret == .Kv && again.c.vault_user_key == "db_user" && again.c.vault_password_key == "db_pass" && again.c.vault_ca == "~/vault-ca.pem"
+        assert again.c.vault.secret == .Kv && again.c.vault.user_key == "db_user" && again.c.vault.password_key == "db_pass" && again.c.vault.ca == "~/vault-ca.pem"
         // Saving after one of them changed starts the open connection again.
         for one in [with_other_ca(f.c.clone()), with_other_key(f.c.clone())] { assert !same_server(f.c, one) }
     }
 }
 
-priv fn with_other_ca(c: bloodql.connection.Connection) -> bloodql.connection.Connection { let out = c.clone(); out.vault_ca = "/other.pem"; out }
-priv fn with_other_key(c: bloodql.connection.Connection) -> bloodql.connection.Connection { let out = c.clone(); out.vault_password_key = "other"; out }
+priv fn with_other_ca(c: bloodql.connection.Connection) -> bloodql.connection.Connection { let out = c.clone(); out.vault.ca = "/other.pem"; out }
+priv fn with_other_key(c: bloodql.connection.Connection) -> bloodql.connection.Connection { let out = c.clone(); out.vault.password_key = "other"; out }
 
 test "VAULT-42 a token written as the CA certificate or a key name is not saved and not repeated" {
     provide { bloodql.db.Engines } {
@@ -1011,7 +1005,7 @@ test "VAULT-42 a token written as the CA certificate or a key name is not saved 
             fill(mut f, slot, pasted)
             assert !ready(mut f) && f.said != "" && !std.text.contains(f.said, pasted)
             choose(mut f, .SignIn, 0)
-            assert ready(mut f) && f.c.vault_ca == "" && f.c.vault_user_key == "" && f.c.vault_password_key == ""
+            assert ready(mut f) && f.c.vault.ca == "" && f.c.vault.user_key == "" && f.c.vault.password_key == ""
         }
     }
 }
@@ -1039,7 +1033,7 @@ test "CONN-33 a SQLite file has no way to sign in" {
         choose(mut g, .Kind, 3)
         fill(mut g, .File, "/x.db")
         assert g.signs() == .Password && on_screen(g) == ""
-        assert ready(mut g) && !g.c.from_vault && g.c.password_from == ""
+        assert ready(mut g) && !g.c.vault.used && g.c.password_from == ""
     }
 }
 
@@ -1085,7 +1079,7 @@ test "VAULT-49 what an agent leads elsewhere does not sign in with Vault until t
         for kind in [bloodql.db.Kind.Postgres, .MySql, .ClickHouse] {
             // Nothing listens on port 1 or 2, so whoever asks Vault is told that it is not there.
             let saved = bloodql.connection.Connection { id: "bloodql-test-vault-49", name: "Shop", kind, host: "127.0.0.1", port: "1", database: "shop", tls: .Off,
-                                                        from_vault: true, vault_path: "database/creds/shop", vault_address: "http://127.0.0.1:1", vault_token_file: "$dir/token" }
+                                                        vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop", address: "http://127.0.0.1:1", token_file: "$dir/token" } }
             assert bloodql.store.save(dir, [saved.clone()])
             let s = State { folder: dir.clone() }
             s.connections = [saved.clone()]
@@ -1094,7 +1088,7 @@ test "VAULT-49 what an agent leads elsewhere does not sign in with Vault until t
             led.port = "2"
             proposed(mut s, led)
             let f = (s.form ?? Form { c: bloodql.connection.Connection {} }).clone()
-            assert f.c.port == "2" && !f.c.from_vault && f.signs() == .Password && f.c.vault_path == saved.vault_path
+            assert f.c.port == "2" && !f.c.vault.used && f.signs() == .Password && f.c.vault.path == saved.vault.path
             let words = form_words(s, f)
             assert std.text.contains(words, "Sign in with is set to Password") && !std.text.contains(words, "Type the password again")
 
@@ -1114,7 +1108,7 @@ test "VAULT-49 what an agent leads elsewhere does not sign in with Vault until t
             s.current = .Some(saved.clone())
             save_form(mut s)
             let list = bloodql.store.load(dir) catch { _ => { assert false; return } }
-            assert list.len() == 1 && list[0].port == "2" && !list[0].from_vault
+            assert list.len() == 1 && list[0].port == "2" && !list[0].vault.used
             assert s.current is .Some(now) && now.port == "2" && now.sign_in() == .Password
             assert s.session != 0 && !std.text.starts_with(failed_as(s.session, s.wants_tables), "vault-")
             bloodql.db.Engines.close(s.session)
@@ -1126,7 +1120,7 @@ test "VAULT-49 what an agent leads elsewhere does not sign in with Vault until t
             let renamed = saved.clone()
             renamed.name = "Shop 2"
             proposed(mut s, renamed)
-            assert s.form is .Some(h) && h.c.from_vault
+            assert s.form is .Some(h) && h.c.vault.used
         }
     }
 }
@@ -1153,6 +1147,6 @@ test "VAULT-51 a token written in any field of Vault is not saved and not repeat
         fill(mut f, .VaultPath, "secret/data/s.shop")
         fill(mut f, .VaultUserKey, "s.user")
         fill(mut f, .VaultNamespace, "r.team")
-        assert ready(mut f) && f.c.vault_user_key == "s.user" && f.c.vault_namespace == "r.team"
+        assert ready(mut f) && f.c.vault.user_key == "s.user" && f.c.vault.space == "r.team"
     }
 }

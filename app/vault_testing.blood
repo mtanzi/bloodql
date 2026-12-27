@@ -8,9 +8,16 @@ pub fn vault_asker() -> u64 needs { Engines } {
     Engines.open(Kind.Vault.number(), "", "", "", "", "")
 }
 
+/// What a connection may leave empty besides the address, the namespace and the token file. The CA file (`ca`) is then
+/// `VAULT_CACERT`, and the keys of a KV secret are `username` and `password`.
+pub struct VaultMore { pub ca: str = "", pub user_key: str = "", pub password_key: str = "" }
+
+priv fn secret_number(secret: bloodql.connection.VaultSecret) -> u32 { match secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }
+
 priv fn vault_values(path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str, more: VaultMore) -> Statement {
-    Statement { sql: path.clone(), values: [.Some(address.clone()), .Some(space.clone()), .Some(token_file.clone()), .Some("${secret_number(secret)}"),
-                                            .Some(more.ca.clone()), .Some(more.user_key.clone()), .Some(more.password_key.clone())] }
+    let settings = bloodql.connection.VaultSettings { used: true, path: path.clone(), secret, address: address.clone(), space: space.clone(), token_file: token_file.clone(),
+                                                      ca: more.ca.clone(), user_key: more.user_key.clone(), password_key: more.password_key.clone() }
+    settings.asked()
 }
 
 /// Asks Vault for a login, on a session of the kind `Vault`. The path is that of its API, such as `database/creds/shop`

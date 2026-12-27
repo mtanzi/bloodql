@@ -534,8 +534,11 @@ void session_refused(const Session *s, Result *r) {
 // longest time of its role there is a new user. The share of the login before is given back after the new one is taken.
 static bool vault_sign_in(Session *s, Result *r) {
     const VaultFrom *v = s->vault;
-    VaultAsk ask = { .address = v->address, .namespace_ = v->namespace_, .token_file = v->token_file, .path = v->path, .kind = v->kind,
-                     .cacert = v->cacert, .user_key = v->user_key, .password_key = v->password_key };
+    VaultAsk ask;
+    if (!vault_ask_of(&v->ask->list[0], &ask)) {
+        result_fail(r, BQL_ERROR, "The settings for Vault were not complete.");
+        return false;
+    }
     VaultLogin login;
     uint64_t share;
     bool reused;
@@ -772,13 +775,7 @@ static void *session_main(void *arg) {
     secret_wipe(s->user);
     if (s->vault) {
         free(s->vault->connection);
-        free(s->vault->path);
-        free(s->vault->address);
-        free(s->vault->namespace_);
-        free(s->vault->token_file);
-        free(s->vault->cacert);
-        free(s->vault->user_key);
-        free(s->vault->password_key);
+        free_request(s->vault->ask);
         free(s->vault);
     }
     if (s->start) free_request(s->start);
@@ -954,6 +951,26 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
     return 0;
 }
 
+// The login comes from Vault, which has to be said before the first request. `connection` is the name it is held under,
+// and `block` the settings, as one statement.
+void bql_vault_from(uint64_t id, const uint8_t *connection, size_t connection_len, const uint8_t *block, size_t len) {
+    Request *ask = unpacked(0, 1, block, len);
+    if (!ask) return;
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        if (!s->vault) {
+            s->vault = must(calloc(1, sizeof *s->vault));
+            *s->vault = (VaultFrom){ copy_bytes(connection, connection_len), ask };
+            ask = NULL;
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+    free_request(ask);
+}
+
 // What runs in every session before anything else. With `reads` it may only read.
 void bql_begin_with(uint64_t id, uint32_t reads, uint32_t statements, const uint8_t *block, size_t len) {
     Request *q = statements ? unpacked(0, statements, block, len) : NULL;
@@ -989,25 +1006,6 @@ void bql_password_from(uint64_t id, const uint8_t *command, size_t len) {
     if (s && len) {
         pthread_mutex_lock(&s->lock);
         if (!s->asks) s->asks = copy_bytes(command, len);
-        pthread_mutex_unlock(&s->lock);
-    }
-    pthread_mutex_unlock(&all);
-}
-
-// The login comes from Vault, which has to be said before the first request. `connection` is the name it is held under.
-void bql_vault_from(uint64_t id, const uint8_t *connection, size_t connection_len, const uint8_t *path, size_t path_len, uint32_t kind,
-                    const uint8_t *address, size_t address_len, const uint8_t *space, size_t space_len, const uint8_t *file, size_t file_len,
-                    const uint8_t *ca, size_t ca_len, const uint8_t *user_key, size_t user_key_len, const uint8_t *password_key, size_t password_key_len) {
-    pthread_mutex_lock(&all);
-    Session *s = find(id);
-    if (s) {
-        pthread_mutex_lock(&s->lock);
-        if (!s->vault) {
-            s->vault = must(calloc(1, sizeof *s->vault));
-            *s->vault = (VaultFrom){ copy_bytes(connection, connection_len), copy_bytes(path, path_len), copy_bytes(address, address_len),
-                                     copy_bytes(space, space_len), copy_bytes(file, file_len), (int)kind,
-                                     copy_bytes(ca, ca_len), copy_bytes(user_key, user_key_len), copy_bytes(password_key, password_key_len) };
-        }
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&all);

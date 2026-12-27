@@ -105,6 +105,15 @@ static void no_core_dumps(void) {
     setrlimit(RLIMIT_CORE, &limit);
 }
 
+bool vault_ask_of(const Statement *settings, VaultAsk *ask) {
+    if (settings->params < 7) return false;
+    for (int i = 0; i < 7; i++) if (!settings->values[i]) return false;
+    char **v = settings->values;
+    *ask = (VaultAsk){ .path = settings->sql, .address = v[0], .namespace_ = v[1], .token_file = v[2], .kind = atoi(v[3]),
+                       .cacert = v[4], .user_key = v[5], .password_key = v[6] };
+    return true;
+}
+
 void vault_place(const VaultAsk *ask, VaultWhere *where) {
     no_core_dumps();
     VaultEnv env = { address_is_written ? NULL : getenv("VAULT_AGENT_ADDR"), address_is_written ? NULL : getenv("VAULT_ADDR"),

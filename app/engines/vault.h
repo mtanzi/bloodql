@@ -26,6 +26,11 @@ typedef struct {
     bool renewable;
 } VaultLogin;
 
+// The settings of a connection as Blood packs them, see `VaultSettings.asked` in `connection.blood`: the path is the
+// statement, and its values are the other settings in the order they have there. The one place that knows the order.
+// `ask` points into the statement. False when a setting is missing.
+bool vault_ask_of(const Statement *settings, VaultAsk *ask);
+
 // Where to ask, with what a connection leaves open filled in.
 typedef struct {
     char *address, *namespace_, *cacert, *token_file;
