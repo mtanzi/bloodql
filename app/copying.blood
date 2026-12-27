@@ -159,7 +159,7 @@ fn copy_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
         } else { w.lost = done.failure.message.clone() }
     } else {
         w.wants_there = 0
-        if done.status == .Ok { w.has = bloodql.catalog.contents(done.handle, done.rows) } else { w.locked = !std.text.starts_with(done.failure.code, "vault-") && asks_password(done.failure.message); w.lost = if w.locked { "${w.to.name} needs its password.\nOpen it once and type it there." } else { "${w.to.name} did not answer.\n${done.failure.message}" } }
+        if done.status == .Ok { w.has = bloodql.catalog.contents(done.handle, done.rows) } else { w.locked = !bloodql.db.is_vault(done.failure.code) && asks_password(done.failure.message); w.lost = if w.locked { "${w.to.name} needs its password.\nOpen it once and type it there." } else { "${w.to.name} did not answer.\n${done.failure.message}" } }
     }
     let fine = done.status == .Ok
     b.copy = .Some(move w)

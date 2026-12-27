@@ -124,14 +124,21 @@ def schedule_checks():
     if run("bin/pack").returncode == 0:
         os.environ["BLOODQL_PACKED"] = "yes"
     out = []
+
+    def script(one):
+        return (*one, run(sys.executable, one[0]))
+
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/older.py", "APP-08"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/monkey.py", "MONKEY-01"), ("tools/vault.py", "VAULT-01"), ("tools/vault_commands.py", "VAULT-28"), ("tools/vault_secrets.py", "VAULT-31"), ("tools/vault_safety.py", "VAULT-52")]):
-            told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
-            log = built.stdout[-2000:] + ran.stdout + ran.stderr
-            out += [(name, title, state == "pass", log) for name, state, title in told]
-            # A script that broke off halfway has not passed.
-            if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
-                out.append((first, f"{path} ran to its end", False, log))
+        ran_all = list(pool.map(script, [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/older.py", "APP-08"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/monkey.py", "MONKEY-01"), ("tools/vault_commands.py", "VAULT-28"), ("tools/vault_secrets.py", "VAULT-31"), ("tools/vault_safety.py", "VAULT-52")]))
+    # Stops the lab's Vault and breaks it, which others sign in with, so it runs by itself, after the rest.
+    ran_all.append(script(("tools/vault.py", "VAULT-01")))
+    for path, first, ran in ran_all:
+        told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
+        log = built.stdout[-2000:] + ran.stdout + ran.stderr
+        out += [(name, title, state == "pass", log) for name, state, title in told]
+        # A script that broke off halfway has not passed.
+        if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
+            out.append((first, f"{path} ran to its end", False, log))
     return out
 
 

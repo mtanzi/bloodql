@@ -46,7 +46,28 @@ database = "clinic"
 user = "ana"
 encryption = "required"
 ssh = "ana@jump.example.com"
+
+[[connection]]
+id = "vaulted"
+name = "Vaulted"
+engine = "postgres"
+label = "staging"
+changes = "never"
+host = "db.example.com"
+database = "clinic"
+sign_in = "vault"
+vault_path = "secret/data/clinic"
+vault_type = "kv"
+vault_address = "https://vault.example.com:8200"
+vault_namespace = "team/clinic"
+vault_token_file = "~/.vault-token"
+vault_ca = "~/vault-ca.pem"
+vault_username_key = "db_user"
+vault_password_key = "db_pass"
 """
+# The first version that signs in with Vault. One before it drops these settings when it saves the connections, which
+# nothing can change now, so going back to it is not asked to keep them.
+VAULT_SINCE = [0, 9, 13]
 SCHEDULE = '[[schedule]]\nid = "a1"\nconnection = "shop"\nquery = "Reports/People"\nminute = "0"\nhour = "9"\nday = "*"\nmonth = "*"\nweekday = "1-5"\n'
 WANTED = {"theme": '"catppuccin-mocha"', "follow": "false", "rows": "500", "motion": "false", "vim": "true", "log_days": "30", "sql_wide": "90"}
 
@@ -113,6 +134,12 @@ class Folder:
         return out
 
 
+def without_vault(files):
+    """The same files without what says how to sign in with Vault."""
+    all_ = [{k: v for k, v in c.items() if k != "sign_in" and not k.startswith("vault_")} for c in files["connections"]["connection"]]
+    return dict(files, connections=dict(files["connections"], connection=all_))
+
+
 def lost(before, after, at=""):
     """What was in `before` and is gone or different in `after`. More than before is fine."""
     if isinstance(before, dict):
@@ -129,6 +156,9 @@ def there_and_back(version):
     said = []
     check = lambda title, good, about="": said.append(("APP-08", f"{version}: {title}", good, about))
     old = package(version)
+    knows_vault = [int(x) for x in version.split(".")] >= VAULT_SINCE
+    seen_by_old = (lambda files: files) if knows_vault else without_vault
+    vaulted = tomllib.loads(CONNECTIONS.format(shop=""))["connection"][2]
     with tempfile.TemporaryDirectory(prefix="bloodql-") as base:
         f = Folder(base)
         try:
@@ -149,23 +179,25 @@ def there_and_back(version):
             check("It saves a board", all("aved" in x for x in saved), saved)
             f.open(old)
             mine, heard = f.kept(), f.ask(old, *READ)
-            check("It has everything to begin with", mine["settings"]["rows"] == 500 and len(mine["connections"]["connection"]) == 2 and any(k.startswith("queries/") for k in mine) and any(k.startswith("boards/") for k in mine) and "60" in heard[4], (list(mine), heard[4]))
+            check("It has everything to begin with", mine["settings"]["rows"] == 500 and len(mine["connections"]["connection"]) == 3 and any(k.startswith("queries/") for k in mine) and any(k.startswith("boards/") for k in mine) and "60" in heard[4], (list(mine), heard[4]))
 
             check("The new one opens", f.open(NEW))
             gone = lost(mine, f.kept())
             check("The new one keeps every setting, connection, query, board and schedule", not gone, gone[:4])
+            gone = lost(vaulted, f.kept()["connections"]["connection"][2])
+            check("The new one keeps how a connection signs in with Vault", not gone, gone[:4])
             now = f.ask(NEW, *READ)
             check("The new one reads all of them", now[2] == heard[2] and now[3] == heard[3] and "60" in now[4] and "Reports/People" in now[1] and "Clinic" in now[0], now)
             f.ask(NEW, ("save_query", {"name": "Made later", "sql": "select 1"}))
             later = f.kept()
 
             check("It opens again after going back", f.open(old))
-            gone = lost(mine, f.kept())
+            gone = lost(seen_by_old(mine), f.kept())
             check("Going back keeps everything too", not gone, gone[:4])
             back = f.ask(old, *READ)
             check("It reads what it had and what was made since", back[2:4] == heard[2:4] and "60" in back[4] and "Made later" in back[1], back)
             f.open(NEW)
-            gone = lost(later, f.kept())
+            gone = lost(seen_by_old(later), f.kept())
             check("And the way to the new one stays open", not gone, gone[:4])
         except Exception as error:
             check("It ran to its end", False, repr(error))

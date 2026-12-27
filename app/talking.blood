@@ -474,7 +474,7 @@ fn errand_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
         if e.name == "measure_schema" && kind == .Sqlite && done.status != .Lost { let text = size_guess(s, hidden); call_done(mut s, e.call, text, false); asker_calls(mut s); return }
         let known = "$sql ${bloodql.asking.arg(args, "code")}"
         // The words go to the provider of the model, so those of Vault stay here.
-        let vaulted = std.text.starts_with(done.failure.code, "vault-")
+        let vaulted = bloodql.db.is_vault(done.failure.code)
         let why = bloodql.asking.without_names(bloodql.asking.without_values("${bloodql.db.told_outside(done.failure)}${if done.failure.hint == "" || vaulted { "" } else { "\n${done.failure.hint}" }}", known, s.map.whole), hidden, s.map.whole)
         let what = if e.name == "show_board" { "This query of the board is wrong.\n${e.list[e.at].sql}\n" } else { "" }
         call_done(mut s, e.call, "$what$why", true)

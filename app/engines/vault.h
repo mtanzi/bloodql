@@ -33,12 +33,6 @@ typedef struct {
     bool own_ca;
 } VaultWhere;
 
-// Reads the login, and gives up after a while. On failure `r` says why, `login` stays empty and `r->code` is one of
-// `vault-address`, `vault-unreachable`, `vault-certificate`, `vault-token-file`, `vault-token`, `vault-path`,
-// `vault-denied`, `vault-no-login`, `vault-sealed`, `vault-busy`, `vault-redirect` and `vault-answer`. For a KV secret without a login, `r->hint` names the key that
-// was not found. `s` is only looked at to notice that somebody stopped the work,
-// and may be null. The connection to Vault never takes the SSH tunnel or the proxy of a database.
-bool vault_login(Session *s, const VaultAsk *ask, VaultLogin *login, Result *r);
 // Whether somebody stopped the work of this session or is closing it. `s` may be null.
 bool vault_stopped(Session *s);
 // Clears all of it from memory.
@@ -47,7 +41,12 @@ void vault_forget(VaultLogin *login);
 // The same in two steps, for whoever has to ask the same Vault again later.
 void vault_place(const VaultAsk *ask, VaultWhere *where);
 void vault_place_free(VaultWhere *where);
-// `ask` gives the path, the kind and the keys. Where to ask comes from `where` alone.
+// `ask` gives the path, the kind and the keys. Where to ask comes from `where` alone. It gives up after a while. On
+// failure `r` says why, `login` stays empty and `r->code` is one of `vault-address`, `vault-unreachable`,
+// `vault-certificate`, `vault-token-file`, `vault-token`, `vault-path`, `vault-denied`, `vault-no-login`,
+// `vault-sealed`, `vault-busy`, `vault-redirect`, `vault-type` and `vault-answer`. For a KV secret without a login,
+// `r->hint` names the key that was not found. `s` is only looked at to notice that somebody stopped the work, and may
+// be null. The connection to Vault never takes the SSH tunnel or the proxy of a database.
 bool vault_read_at(Session *s, const VaultWhere *where, const VaultAsk *ask, VaultLogin *login, Result *r);
 // Asks for `increment` more seconds. 1 when the lease was extended, to `granted` seconds from now, which can be fewer.
 // 0 when Vault could not be asked, so a later try can work, and -1 when Vault will not.

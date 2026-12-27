@@ -268,9 +268,9 @@ test "VAULT-64 only a shared login is waited for, so two tabs ask for a static o
         let token = share_told("BLOODQL_LEASE_TOKEN")
         // This stand-in takes a second and a half for every answer.
         let slow = share_told("BLOODQL_SHARE_SLOW_PLAIN")
-        let one = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+        let one = bloodql.db.vault_asker()
         defer bloodql.db.Engines.close(one)
-        let two = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+        let two = bloodql.db.vault_asker()
         defer bloodql.db.Engines.close(two)
         let began = std.sys.Clock.now()
         for s in [one, two] { assert bloodql.db.vault_login(s, 1, "side-by-side", "database/static-creds/fake", .StaticRole, slow, "", token) }

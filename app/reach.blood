@@ -23,7 +23,7 @@ fn stage_of(code: str, message: str) -> Stage {
     // Vault did its part here. It is the database that refused.
     if code == LOGIN_REFUSED || code == LOGIN_ENDED { return .SignIn }
     // The client for Vault names each of its failures. What it says can name a server or a password, so it is not guessed from.
-    if std.text.starts_with(code, "vault-") { return .Vault }
+    if bloodql.db.is_vault(code) { return .Vault }
     match code {
         "ssh" | "proxy" => return .Way
         "key" | "certificate" | "tls" => return .Encryption

@@ -196,6 +196,14 @@ def dumps(home, env, stand_in, save, address, token):
     files.check("VAULT-78", "A command that uses Vault writes no core dump", hard != 0 and limit == "0", (hard, limit))
 
 
+def shipped():
+    """The engine that answers a session with the user and the password is for tests. Its words tell whether it is there."""
+    with open(f"{lab.ROOT}/build/bloodql", "rb") as f:
+        program = f.read()
+    files.check("VAULT-80", "The program has no way to ask Vault and answer with the password",
+                b"The question for Vault was not complete." not in program and b"Vault would not renew the login" in program)
+
+
 def two_listeners():
     """A port that is free on both loopback addresses, with a listener on each."""
     for _ in range(20):
@@ -209,6 +217,7 @@ def two_listeners():
 
 
 def main():
+    shipped()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home, serving() as stand_in:
         token = f"{home}/token"
         with open(token, "w") as f:

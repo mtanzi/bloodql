@@ -6,7 +6,7 @@ struct Got { why: str = "", message: str = "", user: str = "", password: str = "
 
 /// Everything empty that a connection may leave empty.
 priv fn ask(path: str, address: str, token_file: str) -> Got needs { bloodql.db.Engines, std.sys.Clock } {
-    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let s = bloodql.db.vault_asker()
     defer bloodql.db.Engines.close(s)
     assert bloodql.db.vault_fetch(s, 1, path, .Kv, address, "", token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)
@@ -73,7 +73,7 @@ test "VAULT-45 the CA certificate of a connection wins over a wrong VAULT_CACERT
 }
 
 priv fn ask_trusting(address: str, token_file: str, ca: str) -> Got needs { bloodql.db.Engines, std.sys.Clock, std.sys.Env } {
-    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let s = bloodql.db.vault_asker()
     defer bloodql.db.Engines.close(s)
     // The front takes the namespace off, since the lab's Vault is not one with namespaces.
     assert bloodql.db.vault_fetch_with(s, 1, "secret/data/shop", .Kv, address, "", token_file, bloodql.db.VaultMore { ca: ca.clone() })

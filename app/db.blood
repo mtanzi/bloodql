@@ -26,6 +26,8 @@ extern service Engines {
     fn vault_token(text: [u8]) -> u32 = "bql_vault_token_written"
     /// From now on the address of Vault comes from a connection alone, never from `VAULT_ADDR` or `VAULT_AGENT_ADDR`.
     fn vault_address_written() = "bql_vault_address_written"
+    /// Lets a session ask Vault and answer with what it got, for the tests. The app never calls it, so it does not have it.
+    fn vault_testing() = "bql_vault_testing"
     /// From now on Ctrl C and the like end the program with the leases of Vault ended first.
     fn end_on_signal() = "bql_end_on_signal"
     /// For tests. How long a held login has left, a clock that moves on, and what is done with a login of an age.
@@ -167,34 +169,11 @@ pub struct VaultMore { pub ca: str = "", pub user_key: str = "", pub password_ke
     /// The type of secret is one that only a newer version knows, so Vault is not asked.
     pub newer: bool = false }
 
-priv fn vault_values(path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str, more: VaultMore) -> Statement {
-    Statement { sql: path.clone(), values: [.Some(address.clone()), .Some(space.clone()), .Some(token_file.clone()), .Some("${secret_number(secret)}"),
-                                            .Some(more.ca.clone()), .Some(more.user_key.clone()), .Some(more.password_key.clone())] }
-}
-
-/// Asks Vault for a login, on a session of the kind `Vault`. The path is that of its API, such as `database/creds/shop`
-/// or `secret/data/shop`. An empty address, namespace (`space`) or token file is filled in the way Vault's own tools do it.
-/// The answer is one row with the user and the password. A failure has its name in `failure.code`, such as `vault-token`.
-pub fn vault_fetch(session: u64, ticket: u64, path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str) -> bool needs { Engines } {
-    vault_fetch_with(session, ticket, path, secret, address, space, token_file, VaultMore {})
-}
-
-/// The same, with a CA file or key names of its own.
-pub fn vault_fetch_with(session: u64, ticket: u64, path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str, more: VaultMore) -> bool needs { Engines } {
-    run(session, ticket, .Read, 1, [vault_values(path, secret, address, space, token_file, more)])
-}
-
-/// The same as `vault_fetch`, for the login that is held for a connection. A dynamic role's login is reused while its
-/// lease has time, renewed before it ends and read anew when that fails or it is over. The answer has the user, the
-/// password, the id of the lease, its seconds and whether it can be renewed. The other kinds are read every time.
-pub fn vault_login(session: u64, ticket: u64, connection: str, path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str) -> bool needs { Engines } {
-    let one = vault_values(path, secret, address, space, token_file, VaultMore {})
-    one.values.push(.Some(connection.clone()))
-    run(session, ticket, .Read, 1, [move one])
-}
+/// Whether a failure with this code is one of signing in with Vault, which has nothing to do with the database.
+pub fn is_vault(code: str) -> bool { std.text.starts_with(code, "vault-") }
 
 /// The session signs in with a login from Vault, asked for each time it connects and held under the name `connection`.
-/// Said before the first request. The other arguments are those of `vault_fetch_with`.
+/// Said before the first request. The other arguments are those of `vault_fetch_with` in `vault_testing.blood`.
 pub fn vault_from(session: u64, connection: str, path: str, secret: bloodql.connection.VaultSecret, address: str, space: str, token_file: str, more: VaultMore) needs { Engines } {
     Engines.vault_from(session, connection, path, if more.newer { 3 } else { secret_number(secret) }, address, space, token_file, more.ca, more.user_key, more.password_key)
 }
@@ -204,36 +183,6 @@ pub fn signed_in(session: u64) -> str needs { Engines } { text { mut out => Engi
 
 /// Why a lease could not be ended since this was last asked, or nothing.
 pub fn vault_complaint() -> str needs { Engines } { text { mut out => Engines.vault_complaint(mut out) } }
-
-/// What an answer of Vault says about the lease, as its id, its seconds and whether it can be renewed.
-pub fn vault_lease(status: u32, secret: bloodql.connection.VaultSecret, body: str) -> (str, str, str) needs { Engines } {
-    let all = text { mut out => Engines.vault_read(status, secret_number(secret), body, "", "", mut out) }
-    let parts = std.text.split(all, "\u{1e}")
-    (parts[3].clone(), parts[4].clone(), parts[5].clone())
-}
-
-/// What an answer of Vault with this status means, as the name of the failure, the user and the password.
-pub fn vault_read(status: u32, secret: bloodql.connection.VaultSecret, body: str) -> (str, str, str) needs { Engines } {
-    let all = text { mut out => Engines.vault_read(status, secret_number(secret), body, "", "", mut out) }
-    let parts = std.text.split(all, "\u{1e}")
-    (parts[0].clone(), parts[1].clone(), parts[2].clone())
-}
-
-/// The same with key names of a connection, and with which of them were not found.
-pub fn vault_read_keys(status: u32, secret: bloodql.connection.VaultSecret, body: str, user_key: str, password_key: str) -> (str, str, str, str) needs { Engines } {
-    let all = text { mut out => Engines.vault_read(status, secret_number(secret), body, user_key, password_key, mut out) }
-    let parts = std.text.split(all, "\u{1e}")
-    (parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[6].clone())
-}
-
-/// Where Vault would be asked with these settings of a connection and these variables of the system, as the address,
-/// the namespace, the CA file and the token file. `own_ca` is the CA file of the connection.
-pub fn vault_where(address: str, space: str, token_file: str, agent: str, env_address: str, env_space: str, cacert: str, home: str, own_ca: str) -> Vec<str> needs { Engines } {
-    let all = text { mut out => Engines.vault_settle(address, space, token_file, agent, env_address, env_space, cacert, home, own_ca, mut out) }
-    let parts: Vec<str> = []
-    for part in std.text.split(all, "\u{1e}") { parts.push(part.clone()) }
-    parts
-}
 
 /// How a batch of statements runs. `Read` is refused every write by the database itself.
 /// `Whole` changes everything or nothing. `Rebuild` is the same for SQLite, where a `create table` with two
@@ -291,7 +240,7 @@ pub fn Failure.plain(f: Failure) -> str {
 /// Vault's client says names where Vault is, which secret is read, the file of the token and who Vault signed in, so each
 /// of its failures has one sentence of its own here. The window shows the message itself to the person.
 pub fn told_outside(f: Failure) -> str {
-    if !std.text.starts_with(f.code, "vault-") { return f.message.clone() }
+    if !is_vault(f.code) { return f.message.clone() }
     let out: str = match f.code {
         "vault-address" => "The address of Vault is missing or cannot be used. It has to be written in the connection, under Sign in with."
         "vault-unreachable" => "Vault could not be reached. Test connection in BloodQL says more."

@@ -231,7 +231,7 @@ fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
         if done.status != .Ok {
             let name = if done.session == s.against.away { match s.against.with { .Some(c) => c.name.clone(), .None => "" } } else { "" }
             // Every engine has its own words for a missing password.
-            let secret = !std.text.starts_with(done.failure.code, "vault-") && std.text.contains(std.text.lower(done.failure.message), "password")
+            let secret = !bloodql.db.is_vault(done.failure.code) && std.text.contains(std.text.lower(done.failure.message), "password")
             stop_compare(mut s, if secret && name != "" { "$name wants a password. Open it once and type it, then compare again." } else { done.failure.message.clone() })
             return
         }

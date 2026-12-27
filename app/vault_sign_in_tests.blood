@@ -71,7 +71,7 @@ priv fn sign_told(name: str) -> str needs { std.sys.Env } {
 
 /// The password that is held for the open connection, kept outside the folder of the app for the search of its files.
 priv fn sign_note(c: bloodql.connection.Connection) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let s = bloodql.db.vault_asker()
     defer bloodql.db.Engines.close(s)
     assert bloodql.db.vault_login(s, 1, c.id, c.vault_path, c.vault_secret, c.vault_address, "", c.vault_token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)

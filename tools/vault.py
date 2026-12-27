@@ -3,6 +3,7 @@
 
 Needs Docker. It starts Vault and its database if they are not up, and leaves them up.
 """
+import os
 import subprocess
 import sys
 
@@ -110,10 +111,34 @@ def kv_secrets():
     files.check("VAULT-37", "The KV secrets of both versions and with other key names hold a login that works", not wrong, wrong)
 
 
+def help_policy():
+    """The policy that the help shows, with the lab's role in it, on a token that has nothing else but `default`."""
+    with open(os.path.join(lab.ROOT, "docs", "help", "02-connect.md")) as f:
+        blocks = f.read().split("The token needs a policy.")[-1].split("```")
+    policy = blocks[1].replace('database/creds/shop"', 'database/creds/shop-reader"').replace('database/static-creds/shop"', 'database/static-creds/shop-static"') if len(blocks) > 2 else ""
+    name, got = "bloodql-lab-help", {}
+    if policy:
+        lab.vault_write(f"sys/policies/acl/{name}", {"policy": policy}, method="PUT")
+        token = lab.vault_write("auth/token/create", {"policies": [name], "ttl": "10m"})["auth"]["client_token"]
+        try:
+            login = lab.vault_request("GET", "database/creds/shop-reader", token=token)[1]
+            for path in ("database/static-creds/shop-static", "secret/data/shop", "auth/token/lookup-self"):
+                got[path] = lab.vault_request("GET", path, token=token)[0]
+            lease = login.get("lease_id", "")
+            got["renew"] = lab.vault_request("PUT", "sys/leases/renew", {"lease_id": lease, "increment": 60}, token=token)[0]
+            got["revoke"] = lab.vault_request("PUT", "sys/leases/revoke", {"lease_id": lease, "sync": True}, token=token)[0]
+        finally:
+            lab.vault_request("POST", "auth/token/revoke", {"token": token})
+            lab.vault_request("DELETE", f"sys/policies/acl/{name}")
+    files.check("VAULT-81", "The sample policy of the help lets a token do what BloodQL needs",
+                list(got.values()) == [200, 200, 200, 200, 204], got or "the help has no policy")
+
+
 def main():
     starts()
     logins()
     kv_secrets()
+    help_policy()
     refusals()
     breaks()
     return 1 if files.failed else 0

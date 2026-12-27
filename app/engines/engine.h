@@ -197,7 +197,9 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, vault_engine;
+extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
+// The engine of a kind that only tests have, in the place after the last of the others.
+void engine_of_tests(const Engine *engine);
 
 // The user to sign in as, which is the one from Vault or else the one the connection text names. The caller frees it.
 char *session_user(const Session *s, const char *otherwise);

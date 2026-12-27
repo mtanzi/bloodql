@@ -12,7 +12,7 @@ struct Leased { why: str = "", message: str = "", user: str = "", password: str 
 
 /// Asks for the login that is held for a connection, as a window of the app would.
 priv fn lease_take(connection: str, path: str, secret: bloodql.connection.VaultSecret, address: str, token_file: str) -> Leased needs { bloodql.db.Engines, std.sys.Clock } {
-    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let s = bloodql.db.vault_asker()
     defer bloodql.db.Engines.close(s)
     assert bloodql.db.vault_login(s, 1, connection, path, secret, address, "", token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)
@@ -28,7 +28,7 @@ priv fn lease_release(connection: str) needs { bloodql.db.Engines } { bloodql.db
 
 /// A session that asks for the login and stays, so it has a share until it is closed.
 priv fn lease_keep(connection: str, path: str, token_file: str, address: str) -> u64 needs { bloodql.db.Engines, std.sys.Clock } {
-    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let s = bloodql.db.vault_asker()
     assert bloodql.db.vault_login(s, 1, connection, path, .DynamicRole, address, "", token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)
     assert r.failure.code == ""
@@ -250,7 +250,7 @@ test "VAULT-18 a lease that is over or cannot be renewed gives way to a new logi
 
 /// Asks for a login and leaves before the answer is there. Gives the user that Vault made, the one at `at` in `noted`.
 priv fn lease_abandon(connection: str, address: str, token_file: str, noted: str, at: u64) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
-    let asking = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let asking = bloodql.db.vault_asker()
     assert bloodql.db.vault_login(asking, 1, connection, SHOP_ROLE, .DynamicRole, address, "", token_file)
     let user = ""
     for _ in 0..100 {
@@ -304,7 +304,7 @@ test "VAULT-19 disconnecting, changing and removing a connection take the databa
 
         // Leaving while Vault is still being asked holds nothing, whether it had begun or not.
         for _ in 0..5 {
-            let asking = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+            let asking = bloodql.db.vault_asker()
             assert bloodql.db.vault_login(asking, 1, "hurried", SHOP_ROLE, .DynamicRole, LEASE_VAULT, "", token)
             bloodql.db.Engines.close(asking)
             lease_release("hurried")
@@ -411,7 +411,7 @@ test "VAULT-55 a lease is held, renewed and ended whatever the type of the secre
         let token = lease_told("BLOODQL_LEASE_TOKEN")
         // The path of a dynamic role, saved as a static role and as a KV secret.
         for (name, secret) in [("as-static", bloodql.connection.VaultSecret.StaticRole), ("as-kv", .Kv)] {
-            let keeper = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+            let keeper = bloodql.db.vault_asker()
             assert bloodql.db.vault_login(keeper, 1, name, BRIEF_ROLE, secret, LEASE_VAULT, "", token)
             let got = bloodql.db.wait_for(keeper, 1, 60_000)
             bloodql.db.Engines.free(got.handle)

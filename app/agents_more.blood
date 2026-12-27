@@ -29,7 +29,7 @@ fn no_vault(args: std.json.Value) fails { No } {
 /// What a failure says to an agent. What the client of Vault says names where Vault is, and what it adds names the keys
 /// of a secret, which are the person's own like its other settings.
 fn failure_words(f: bloodql.db.Failure) -> str {
-    if f.hint == "" || std.text.starts_with(f.code, "vault-") { bloodql.db.told_outside(f) } else { "${f.message} ${f.hint}" }
+    if f.hint == "" || bloodql.db.is_vault(f.code) { bloodql.db.told_outside(f) } else { "${f.message} ${f.hint}" }
 }
 
 /// A connection with what an agent wants to be different.

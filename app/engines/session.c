@@ -818,16 +818,21 @@ int32_t bql_wake_fd(void) {
     return fd;
 }
 
+static const Engine *tests_engine;
+
+void engine_of_tests(const Engine *engine) { tests_engine = engine; }
+
 // `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring, 3 for MySQL and
 // 4 for ClickHouse. Nothing is contacted until
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &vault_engine };
-    if (kind >= sizeof engines / sizeof *engines) return 0;
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine };
+    size_t all_but_tests = sizeof engines / sizeof *engines;
+    if (kind > all_but_tests || (kind == all_but_tests && !tests_engine)) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
-    s->engine = engines[kind];
+    s->engine = kind < all_but_tests ? engines[kind] : tests_engine;
     s->window = at_work;
     s->target = copy_bytes(target, target_len);
     s->password = copy_bytes(password, password_len);

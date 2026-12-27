@@ -638,14 +638,6 @@ bool vault_read_at(Session *s, const VaultWhere *where, const VaultAsk *ask, Vau
     return login->user != NULL;
 }
 
-bool vault_login(Session *s, const VaultAsk *ask, VaultLogin *login, Result *r) {
-    VaultWhere where;
-    vault_place(ask, &where);
-    bool got = vault_read_at(s, &where, ask, login, r);
-    vault_place_free(&where);
-    return got;
-}
-
 // `{"lease_id":"…"` and then `more`, which closes it.
 static char *about_lease(const char *lease, const char *more) {
     // All the room at once, so growing leaves no copy of the lease id behind.
@@ -710,52 +702,6 @@ uint64_t vault_token_stamp(const VaultWhere *where) {
     // Any change of the file changes this, which is all it is for.
     return ((uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec) ^ ((uint64_t)about.st_ino << 20) ^ (uint64_t)about.st_size;
 }
-
-// The engine, for asking from a session. The statement is the path, and its values are the address, the namespace, the
-// token file, the number of the kind, the CA file, and the keys of the user and of the password. The answer is one row with the user and the password.
-
-static bool vault_open(Session *s, Result *r) {
-    (void)r;
-    s->conn = s;
-    return true;
-}
-
-// With an eighth value, the id of a connection, the login is the one that is held for it. See `lease.c`.
-static void vault_run(Session *s, Request *q, Result *r) {
-    const Statement *st = &q->list[0];
-    bool complete = st->params == 7 || st->params == 8;
-    for (uint32_t i = 0; complete && i < st->params; i++) complete = st->values[i] != NULL;
-    if (!complete) { fail(r, "vault-answer", "The question for Vault was not complete."); return; }
-    VaultAsk ask = { .address = st->values[0], .namespace_ = st->values[1], .token_file = st->values[2], .path = st->sql, .kind = atoi(st->values[3]),
-                     .cacert = st->values[4], .user_key = st->values[5], .password_key = st->values[6] };
-    VaultLogin login;
-    if (st->params == 8) {
-        // A session of this kind keeps its share until it is closed, as one of a database does.
-        uint64_t share;
-        bool reused;
-        if (!vault_hold(s, st->values[7], &ask, &login, &share, &reused, r)) return;
-        pthread_mutex_lock(&s->lock);
-        uint64_t before = s->share;
-        s->share = share;
-        pthread_mutex_unlock(&s->lock);
-        vault_give(before);
-    } else if (!vault_login(s, &ask, &login, r)) return;
-    r->secret = true;
-    static const char *const names[] = { "user", "password", "lease", "duration", "renewable" };
-    result_columns(r, 5);
-    for (int i = 0; i < 5; i++) r->names[i] = copy_text(names[i]);
-    char seconds[16];
-    snprintf(seconds, sizeof seconds, "%u", login.duration);
-    const char *values[] = { login.user, login.password, login.lease ? login.lease : "", seconds, login.renewable ? "true" : "false" };
-    for (int i = 0; i < 5; i++) result_value(r, values[i], strlen(values[i]), false);
-    r->rows = 1;
-    vault_forget(&login);
-}
-
-static void vault_close(Session *s) { s->conn = NULL; }
-static void vault_cancel(Session *s) { (void)s; }
-
-const Engine vault_engine = { vault_open, vault_run, vault_close, vault_cancel, .loader = NULL };
 
 // The two parts that need no server, for their tests.
 

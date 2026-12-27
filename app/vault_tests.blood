@@ -12,7 +12,7 @@ priv const VERSION_2: str = "\"metadata\":{\"version\":1,\"created_time\":\"2026
 struct Got { why: str = "", message: str = "", hint: str = "", user: str = "", password: str = "" }
 
 priv fn ask(path: str, secret: bloodql.connection.VaultSecret, address: str, token_file: str) -> Got needs { bloodql.db.Engines, std.sys.Clock } {
-    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let s = bloodql.db.vault_asker()
     defer bloodql.db.Engines.close(s)
     assert bloodql.db.vault_fetch(s, 1, path, secret, address, "", token_file)
     let r = bloodql.db.wait_for(s, 1, 60_000)
@@ -268,7 +268,7 @@ test "VAULT-39 a secret of the lab without a named key fails by name and says wh
 }
 
 priv fn ask_keys(path: str, secret: bloodql.connection.VaultSecret, token_file: str, user_key: str, password_key: str) -> Got needs { bloodql.db.Engines, std.sys.Clock } {
-    let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    let s = bloodql.db.vault_asker()
     defer bloodql.db.Engines.close(s)
     assert bloodql.db.vault_fetch_with(s, 1, path, secret, VAULT, "", token_file, bloodql.db.VaultMore { user_key: user_key.clone(), password_key: password_key.clone() })
     let r = bloodql.db.wait_for(s, 1, 60_000)
@@ -283,7 +283,7 @@ test "VAULT-45 a CA certificate that cannot be read is a certificate failure" {
         let token = file(dir, "token", TOKEN)
         // A file that is not there and a folder. Nothing is asked, so no Vault has to listen.
         for ca in ["$dir/not-there.pem", dir.clone()] {
-            let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+            let s = bloodql.db.vault_asker()
             defer bloodql.db.Engines.close(s)
             assert bloodql.db.vault_fetch_with(s, 1, "database/creds/shop", .DynamicRole, "https://127.0.0.1:1", "", token, bloodql.db.VaultMore { ca: ca.clone() })
             let r = bloodql.db.wait_for(s, 1, 60_000)
@@ -406,7 +406,7 @@ test "VAULT-51 the client refuses a token written in any field, and never says i
                               (5, "vault-no-login"), (6, "vault-no-login")] {
                 let one = ["secret/data/shop", nowhere.clone(), "", token.clone(), "", "", ""]
                 one[at] = pasted.clone()
-                let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+                let s = bloodql.db.vault_asker()
                 defer bloodql.db.Engines.close(s)
                 assert bloodql.db.vault_fetch_with(s, 1, one[0], .Kv, one[1], one[2], one[3], bloodql.db.VaultMore { ca: one[4].clone(), user_key: one[5].clone(), password_key: one[6].clone() })
                 let r = bloodql.db.wait_for(s, 1, 60_000)
