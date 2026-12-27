@@ -330,6 +330,8 @@ static bool is_version_2(const char *data, const char *end) {
 static const char *understand(int code, int kind, const char *body, size_t len, const char *user_key, const char *password_key,
                               VaultLogin *login, char *missing, size_t room) {
     if (len > MOST_ANSWER) return "vault-answer";
+    // Vault answers so when its database is down or the statements of a role fail, which is no fault of the address.
+    if (code == 500 || code == 502) return "vault-server";
     // Vault says these three clearly, so each has a name of its own. A standby sends on to the active server, and a redirect
     // is never followed.
     if (code == 503) return "vault-sealed";
@@ -367,6 +369,7 @@ static void explain(Result *r, const char *name, int code, const char *host, con
     if (!strcmp(name, "vault-token")) snprintf(why, sizeof why, "Vault did not accept the token, which may have expired. Sign in with vault login again.");
     else if (!strcmp(name, "vault-path")) snprintf(why, sizeof why, "Vault has nothing at %.200s. Check the secret path and its type.", path);
     else if (!strcmp(name, "vault-denied")) snprintf(why, sizeof why, "Vault does not let this token read %.200s. Ask for a policy that allows it, or sign in with vault login again if the token has expired.", path);
+    else if (!strcmp(name, "vault-server")) snprintf(why, sizeof why, "Vault at %.255s had an error of its own, with status %d. Its log says more, often about the database or the role.", host, code);
     else if (!strcmp(name, "vault-sealed")) snprintf(why, sizeof why, "Vault at %.255s is sealed or not ready. Somebody there has to unseal it.", host);
     else if (!strcmp(name, "vault-busy")) snprintf(why, sizeof why, "Vault at %.255s takes no more requests right now. Wait a moment and try again.", host);
     else if (!strcmp(name, "vault-redirect")) snprintf(why, sizeof why, "Vault at %.255s sends on to another server, which BloodQL does not follow. Write the address of the active server.", host);

@@ -49,7 +49,7 @@ void vault_place_free(VaultWhere *where);
 // `ask` gives the path, the kind and the keys. Where to ask comes from `where` alone. It gives up after a while. On
 // failure `r` says why, `login` stays empty and `r->code` is one of `vault-address`, `vault-unreachable`,
 // `vault-certificate`, `vault-token-file`, `vault-token`, `vault-path`, `vault-denied`, `vault-no-login`,
-// `vault-sealed`, `vault-busy`, `vault-redirect`, `vault-type` and `vault-answer`. For a KV secret without a login,
+// `vault-sealed`, `vault-busy`, `vault-server`, `vault-redirect`, `vault-type` and `vault-answer`. For a KV secret without a login,
 // `r->hint` names the key that was not found. `s` is only looked at to notice that somebody stopped the work, and may
 // be null. The connection to Vault never takes the SSH tunnel or the proxy of a database.
 bool vault_read_at(Session *s, const VaultWhere *where, const VaultAsk *ask, VaultLogin *login, Result *r);

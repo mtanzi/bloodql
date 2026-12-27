@@ -105,7 +105,7 @@ priv fn read_as(status: u32, secret: bloodql.connection.VaultSecret, body: str) 
 
 test "VAULT-67 a sealed Vault, a busy one and a standby are told apart" {
     provide { bloodql.db.Engines } {
-        for (status, name) in [(503u32, "vault-sealed"), (429, "vault-busy"), (307, "vault-redirect"), (301, "vault-redirect"), (500, "vault-answer"), (502, "vault-answer")] {
+        for (status, name) in [(503u32, "vault-sealed"), (429, "vault-busy"), (307, "vault-redirect"), (301, "vault-redirect"), (500, "vault-server"), (502, "vault-server"), (504, "vault-answer")] {
             assert read_as(status, .DynamicRole, "{\"errors\":[\"Vault is sealed\"]}") == name
             assert read_as(status, .Kv, "") == name
         }
@@ -149,7 +149,7 @@ test "VAULT-07 an answer that is not understood never gives a login" {
         assert read_as(401, .DynamicRole, "") == "vault-token"
         assert read_as(404, .Kv, "{\"errors\":[]}") == "vault-path"
         assert read_as(400, .DynamicRole, "{\"errors\":[\"unknown role: shop\"]}") == "vault-path"
-        for status in [0u32, 204, 400, 500] {
+        for status in [0u32, 204, 400, 504] {
             assert read_as(status, .DynamicRole, "{\"data\":{\"username\":\"a\",\"password\":\"b\"}}") == "vault-answer"
         }
     }

@@ -187,6 +187,8 @@ pub struct Connection {
     pub server_name: str = ""
     /// A command that prints the password, and SQL that runs in every session before anything else.
     pub password_from: str = ""
+    /// A `sign_in` that only a newer version knows, as it was saved. It is written back as it is, and nothing connects.
+    pub newer_sign_in: str = ""
     pub vault: VaultSettings = VaultSettings {}
     pub begins: str = ""
     /// After how many seconds reading is stopped, and after how many minutes without work it disconnects. Zero is never.
@@ -213,6 +215,7 @@ pub fn Connection.leave_vault(mut c: Connection) {
     // Vault named whoever signed in.
     if c.vault.used { c.user = "" }
     c.vault = VaultSettings {}
+    c.newer_sign_in = ""
 }
 
 /// Whether somebody pasted a token of Vault where something else goes. It would be saved and said in messages.
@@ -276,8 +279,10 @@ pub fn Connection.open(c: Connection, password: str) -> u64 needs { bloodql.db.E
 /// is given here and of the one in the keyring.
 pub fn Connection.open_holding(c: Connection, password: str, holder: str) -> u64 needs { bloodql.db.Engines } {
     let vault = c.kind != .Sqlite && c.sign_in() == .Vault
-    let session = bloodql.db.Engines.open(c.kind.number(), c.target(), if vault { "" } else { password }, c.id, c.ssh, c.ssh_key)
+    let unknown = c.kind != .Sqlite && !vault && c.newer_sign_in != ""
+    let session = bloodql.db.Engines.open(c.kind.number(), c.target(), if vault || unknown { "" } else { password }, c.id, c.ssh, c.ssh_key)
     if session == 0 { return 0 }
+    if unknown { bloodql.db.Engines.newer_sign_in(session) }
     if c.hides { bloodql.db.Engines.hide(session, 1, c.own_names()) }
     if c.kind != .Sqlite { for (what, text) in [(0u32, c.proxy.clone()), (1u32, c.proxy_command.clone()), (2u32, c.server_name.clone())] { bloodql.db.Engines.way(session, what, text) } }
     if c.ssh != "" { for (what, text) in [(5u32, c.ssh_jump.clone()), (6u32, c.ssh_agent.clone())] { bloodql.db.Engines.way(session, what, text) } }
@@ -581,6 +586,7 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "proxy_command", c.proxy_command)
         push_line(mut out, "server_name", c.server_name)
         push_line(mut out, "password_from", c.password_from)
+        if c.newer_sign_in != "" && !c.vault.used { push_line(mut out, "sign_in", c.newer_sign_in) }
         c.vault.write(mut out)
         push_line(mut out, "begins_with", c.begins)
         if c.stop_after != 0 { out.push("stop_after = ${c.stop_after}\n") }
@@ -649,6 +655,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             proxy_command: item.get_str("proxy_command") ?? ""
             server_name: item.get_str("server_name") ?? ""
             password_from: item.get_str("password_from") ?? ""
+            newer_sign_in: { let word = item.get_str("sign_in") ?? ""; if word == "" || word == "vault" || word == "password" || word == "command" { "" } else { word.clone() } }
             // Anything but Vault is told by `password_from`, as in files from before there was a choice.
             vault: vault_read(item)
             begins: item.get_str("begins_with") ?? ""
@@ -783,6 +790,24 @@ test "CONN-32 a sign-in source that is not understood is told by the command" {
     for value in ["\"Vault\"", "\"keychain\"", "\"\"", "3", "true", "[\"vault\"]", "\"password\"", "\"command\""] {
         let odd = read_all("[[connection]]\nname = \"a\"\nsign_in = $value\nvault_type = $value\n\n[[connection]]\nname = \"b\"\nsign_in = $value\npassword_from = \"echo hush\"\n") catch { _ => { assert false; return } }
         assert odd.len() == 2 && odd[0].sign_in() == .Password && odd[1].sign_in() == .Command && odd[0].vault.secret == .DynamicRole
+    }
+}
+
+test "CONN-32 a sign-in that only a newer version knows is kept, and nothing connects with it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let text = "[[connection]]\nid = \"later\"\nname = \"a\"\nhost = \"127.0.0.1\"\nport = \"1\"\nencryption = \"off\"\nsign_in = \"aws-iam\"\n"
+        let list = read_all(text) catch { _ => { assert false; return } }
+        assert std.text.contains(write_all(list), "sign_in = \"aws-iam\"\n")
+        let s = list[0].open("typed")
+        defer bloodql.db.Engines.close(s)
+        assert bloodql.db.run(s, 1, .Read, 1, [bloodql.db.Statement.of("select 1")])
+        let r = bloodql.db.wait_for(s, 1, 60_000)
+        defer bloodql.db.Engines.free(r.handle)
+        assert r.failure.code == "sign-in-newer" && std.text.contains(r.failure.message, "newer version of BloodQL")
+        // A connection from somebody else signs in with a password.
+        let left = list[0].clone()
+        left.leave_vault()
+        assert !std.text.contains(write_all([left]), "sign_in")
     }
 }
 

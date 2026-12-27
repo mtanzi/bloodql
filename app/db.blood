@@ -13,6 +13,8 @@ extern service Engines {
     fn limits(session: u64, most: u64, rest: u32) = "bql_limits"
     fn password_from(session: u64, command: [u8]) = "bql_password_from"
     fn vault_from(session: u64, connection: [u8], settings: [u8]) = "bql_vault_from"
+    /// The connection signs in in a way that only a newer version knows, so the session says so and never connects.
+    fn newer_sign_in(session: u64) = "bql_newer_sign_in"
     fn signed_in(session: u64, mut out: [u8]) -> i64 = "bql_signed_in"
     /// The two parts of `engines/vault.c` that need no server. What an answer of Vault means, and where it would be asked.
     fn vault_read(status: u32, secret: u32, body: [u8], user_key: [u8], password_key: [u8], mut out: [u8]) -> i64 = "bql_vault_read"
@@ -244,6 +246,7 @@ pub fn told_outside(f: Failure) -> str {
         "vault-no-login" => "The secret in Vault holds no login for this connection. The person can check it in BloodQL."
         "vault-type" => "This connection was made by a newer version of BloodQL. The person can update it or choose another type."
         "vault-sealed" => "Vault is sealed or not ready. Somebody there has to unseal it."
+        "vault-server" => "Vault had an error of its own. Its log says more, often about the database or the role."
         "vault-busy" => "Vault takes no more requests right now. Trying again in a moment can work."
         "vault-redirect" => "Vault sends on to another server, which BloodQL does not follow. The person can write the address of the active server."
         "vault-answer" => "The answer of Vault was not understood. Test connection in BloodQL says more."

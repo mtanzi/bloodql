@@ -28,7 +28,7 @@ fn stage_of(code: str, message: str) -> Stage {
         "ssh" | "proxy" => return .Way
         "key" | "certificate" | "tls" => return .Encryption
         "start" => return .Start
-        "command" | "password" | "28P01" | "28000" => return .SignIn
+        "command" | "password" | "28P01" | "28000" | "sign-in-newer" => return .SignIn
         _ => ()
     }
     let text = std.text.lower(message)
@@ -82,6 +82,7 @@ fn vault_hint(c: bloodql.connection.Connection, code: str) -> str {
         "vault-denied" => "The policy of the token needs to read this path, or the token has expired. A dynamic role also needs to update sys/leases/renew and sys/leases/revoke."
         "vault-type" => "Update BloodQL, or choose another Type under Sign in with."
         "vault-sealed" => "Run vault status in a terminal. It says Sealed true until somebody unseals Vault."
+        "vault-server" => "Look in the log of Vault. Often the database of the role cannot be reached or a statement of the role fails."
         "vault-busy" => "Wait a few seconds and test again. Whoever runs Vault sets how many requests it takes."
         "vault-redirect" => "Under Address, write the address of the active server or of what stands before all of them. vault status calls it Active Node Address."
         "vault-no-login" => if c.vault.secret == .Kv { "Check Username key and Password key in this connection, and that Type fits the path." } else { "The keys have to be called username and password. Check that Type fits the path." }
@@ -308,7 +309,7 @@ test "VAULT-48 a refused login that Vault gave points at Vault, and a typed one 
 
 test "VAULT-67 each of a sealed, a busy and a standby Vault has a hint of its own" {
     let c = bloodql.connection.Connection { host: "db", vault: bloodql.connection.VaultSettings { used: true, path: "database/creds/shop" } }
-    for (code, tip) in [("vault-sealed", "unseals"), ("vault-busy", "test again"), ("vault-redirect", "active server")] {
+    for (code, tip) in [("vault-sealed", "unseals"), ("vault-busy", "test again"), ("vault-redirect", "active server"), ("vault-server", "log of Vault")] {
         assert stage_of(code, "What Vault said.") == .Vault
         assert std.text.contains(to_try(c, .Vault, code, "What Vault said."), tip)
     }

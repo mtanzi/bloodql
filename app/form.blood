@@ -277,6 +277,7 @@ fn choose(mut f: Form, what: Choice, at: u64) {
         .SignIn => {
             let way: bloodql.connection.SignIn = match at { 0 => .Password, 1 => .Command, _ => .Vault }
             f.signing = .Some(way)
+            f.c.newer_sign_in = ""
             f.c.vault.used = way == .Vault
             // Only Vault is stored as the source, and a command is what makes it Command. So leaving Command drops the command.
             if way != .Command { f.c.password_from = "" }
@@ -631,7 +632,7 @@ priv fn takes_keys(secret: bloodql.connection.VaultSecret) -> bool { secret == .
 priv fn sign_in_fields(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let c: view bloodql.connection.Connection = f.c
     let way = f.signs()
-    choice_row(mut v, t, "sign-in", "Sign in with", ["Password", "Command", "Vault"], match way { .Password => 0, .Command => 1, .Vault => 2 }, .SignIn)
+    choice_row(mut v, t, "sign-in", "Sign in with", ["Password", "Command", "Vault"], if c.newer_sign_in != "" { 3 } else { match way { .Password => 0, .Command => 1, .Vault => 2 } }, .SignIn)
     if way == .Vault {
         entry(mut v, t, "vault-path", "Secret path", "database/creds/shop", c.vault.path, .Fill, .VaultPath)
         choice_row(mut v, t, "vault-type", "Type", ["Dynamic role", "Static role", "KV"], if c.vault.newer != "" { 3 } else { match c.vault.secret { .DynamicRole => 0, .StaticRole => 1, .Kv => 2 } }, .VaultType)

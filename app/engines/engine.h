@@ -150,6 +150,8 @@ struct Session {
     // password, and both are only ever in memory.
     VaultFrom *vault;
     char *user;
+    // The connection signs in in a way that only a newer version knows, so it never connects.
+    bool newer_sign_in;
     // Its share of the held login, see `lease.h`, or 0, and whether that login was used before this time.
     uint64_t share;
     bool reused;

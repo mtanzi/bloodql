@@ -566,6 +566,12 @@ static bool vault_sign_in(Session *s, Result *r) {
 }
 
 bool session_open(Session *s, Result *r) {
+    if (s->newer_sign_in) {
+        result_fail(r, BQL_ERROR, "This connection was made by a newer version of BloodQL, which signs in in a way that this one does not know. Update BloodQL, or choose another Sign in with.");
+        free(r->code);
+        r->code = copy_text("sign-in-newer");
+        return false;
+    }
     pthread_mutex_lock(&s->lock);
     s->turn++;
     pthread_mutex_unlock(&s->lock);
@@ -692,7 +698,7 @@ static void *session_main(void *arg) {
         r->ticket = q->ticket;
         r->flow = q->flow;
         s->began = now_micros();
-        if (!s->conn && !s->asks && !s->vault && !*s->password && *s->secret) {
+        if (!s->conn && !s->asks && !s->vault && !s->newer_sign_in && !*s->password && *s->secret) {
             char *kept = keyring_read(s->secret);
             if (kept) { free(s->password); s->password = kept; }
         }
@@ -960,6 +966,17 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
 
 // The login comes from Vault, which has to be said before the first request. `connection` is the name it is held under,
 // and `block` the settings, as one statement.
+void bql_newer_sign_in(uint64_t id) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        s->newer_sign_in = true;
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+}
+
 void bql_vault_from(uint64_t id, const uint8_t *connection, size_t connection_len, const uint8_t *block, size_t len) {
     Request *ask = unpacked(0, 1, block, len);
     if (!ask) return;
