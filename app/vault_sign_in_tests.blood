@@ -70,20 +70,22 @@ priv fn sign_note(c: bloodql.connection.Connection) needs { bloodql.db.Engines, 
 }
 
 test "VAULT-24 a user typed before the switch to Vault is not written down anywhere" {
-    let f = Form { c: bloodql.connection.Connection {} }
-    fill(mut f, .User, "typed-before")
-    fill(mut f, .Password, "hush")
-    choose(mut f, .SignIn, 2)
-    fill(mut f, .VaultPath, SIGN_ROLE)
-    assert ready(mut f) && f.c.user == "" && f.typed_password() == ""
-    // Nor when a file or a caller still has one.
-    let c = f.c.clone()
-    c.user = "left-over"
-    let written = bloodql.connection.write_all([c.clone()])
-    assert !std.text.contains(written, "left-over") && !std.text.contains(written, "user =")
-    assert !std.text.contains(c.target(), "user=")
-    let back = bloodql.connection.read_all("[[connection]]\nname = \"a\"\nuser = \"by-hand\"\nsign_in = \"vault\"\nvault_path = \"database/creds/shop\"\n") catch { _ => { assert false; return } }
-    assert back.len() == 1 && back[0].user == ""
+    provide { bloodql.db.Engines } {
+        let f = Form { c: bloodql.connection.Connection {} }
+        fill(mut f, .User, "typed-before")
+        fill(mut f, .Password, "hush")
+        choose(mut f, .SignIn, 2)
+        fill(mut f, .VaultPath, SIGN_ROLE)
+        assert ready(mut f) && f.c.user == "" && f.typed_password() == ""
+        // Nor when a file or a caller still has one.
+        let c = f.c.clone()
+        c.user = "left-over"
+        let written = bloodql.connection.write_all([c.clone()])
+        assert !std.text.contains(written, "left-over") && !std.text.contains(written, "user =")
+        assert !std.text.contains(c.target(), "user=")
+        let back = bloodql.connection.read_all("[[connection]]\nname = \"a\"\nuser = \"by-hand\"\nsign_in = \"vault\"\nvault_path = \"database/creds/shop\"\n") catch { _ => { assert false; return } }
+        assert back.len() == 1 && back[0].user == ""
+    }
 }
 
 test "VAULT-25 a failure of Vault has its name and no secret, and nothing asks for a password" {

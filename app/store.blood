@@ -104,7 +104,8 @@ pub fn replace_private(path: str, text: str) -> bool needs { std.sys.Fs } {
 
 pub fn save(folder: str, list: [bloodql.connection.Connection]) -> bool needs { std.sys.Fs } {
     make_folder(folder)
-    put("$folder/connections.toml", bloodql.connection.write_all(list))
+    // It names where Vault is, which nobody else on this computer has to know. A file that others could read is closed by this.
+    write_private("$folder/connections.toml", bloodql.connection.write_all(list))
 }
 
 test "SAVE-03 connections survive a restart, and a broken file is never overwritten silently" {
@@ -122,5 +123,24 @@ test "SAVE-03 connections survive a restart, and a broken file is never overwrit
         let back: Vec<bloodql.connection.Connection> = load(home) catch { _ => { readable = false; [] } }
         assert back.len() == 0
         assert !readable
+    }
+}
+
+test "SAVE-08 the file of the connections is only for its owner, also one that others could read before" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_store")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = "$dir/connections.toml"
+        let c = bloodql.connection.from_file("/tmp/x.db")
+        c.id = "a"
+        assert save(dir, [c.clone()])
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        // As a version before this one left it.
+        std.sys.Fs.remove(path)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o644)?
+        std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.stat(path)?.mode & 0o044 != 0
+        assert save(dir, [c.clone()])
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600 && load(dir)?[0] == c
     }
 }

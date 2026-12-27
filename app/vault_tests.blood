@@ -189,8 +189,8 @@ test "VAULT-38 both versions of KV give the login, under the usual names or thos
         // With all of it, such a secret is taken for version 2 (C35).
         assert read_as(200, .Kv, "{\"data\":{$inner,$VERSION_2,\"username\":\"a\",\"password\":\"b\"}}") == "inner inner"
         for body in ["{}", "{\"data\":null}", "{\"data\":[]}"] { assert read_as(200, .Kv, body) == "vault-answer" }
-        // Neither version comes with a lease to renew or end.
-        let (lease, seconds, renews) = bloodql.db.vault_lease(200, .Kv, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,\"data\":{\"username\":\"a\",\"password\":\"b\"}}")
+        // Vault answers for a KV secret of either version with a time and no id, which is no lease to renew or end.
+        let (lease, seconds, renews) = bloodql.db.vault_lease(200, .Kv, "{\"lease_id\":\"\",\"lease_duration\":2764800,\"renewable\":false,\"data\":{\"username\":\"a\",\"password\":\"b\"}}")
         assert lease == "" && seconds == "0" && renews == "false"
     }
 }
@@ -380,6 +380,43 @@ test "VAULT-47 a Vault on this computer takes a token with an id somebody chose"
             for text in [TOKEN, "root", "hvs.$FAKE"] { refused(ask(role, .DynamicRole, address, file(dir, "token", text)), "vault-unreachable") }
             // What could not be a token anywhere is still refused.
             for text in ["one\ntwo\n", "two words", ""] { refused(ask(role, .DynamicRole, address, file(dir, "token", text)), "vault-token-file") }
+        }
+    }
+}
+
+test "VAULT-51 the client refuses a token written in any field, and never says it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-vault")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let token = file(dir, "token", TOKEN)
+        // Port 1 has nothing listening on it, so a field that is let through ends as a Vault that is not there.
+        let nowhere = "http://127.0.0.1:1"
+        for pasted in ["hvs.pasted-token-41b7", "s.FakeFakeFakeFakeFake0000"] {
+            // Which field has it, and the name of the failure.
+            for (at, why) in [(0u64, "vault-path"), (1, "vault-address"), (2, "vault-address"), (3, "vault-token-file"), (4, "vault-certificate"),
+                              (5, "vault-no-login"), (6, "vault-no-login")] {
+                let one = ["secret/data/shop", nowhere.clone(), "", token.clone(), "", "", ""]
+                one[at] = pasted.clone()
+                let s = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+                defer bloodql.db.Engines.close(s)
+                assert bloodql.db.vault_fetch_with(s, 1, one[0], .Kv, one[1], one[2], one[3], bloodql.db.VaultMore { ca: one[4].clone(), user_key: one[5].clone(), password_key: one[6].clone() })
+                let r = bloodql.db.wait_for(s, 1, 60_000)
+                defer bloodql.db.Engines.free(r.handle)
+                assert "$at ${r.failure.code}" == "$at $why"
+                assert !std.text.contains(r.failure.message, pasted) && !std.text.contains(r.failure.hint, pasted)
+            }
+        }
+    }
+}
+
+test "VAULT-53 a reply with a vertical tab or a form feed is read and never ends the app" {
+    provide { bloodql.db.Engines } {
+        for blank in ["\u{b}", "\u{c}"] {
+            // As Vault answers, with a name before the values that nothing here reads.
+            // Nothing odd before the first name, or the older client gave up before it came to the colon.
+            let body = "{\"request_id\"$blank:$blank\"r\"$blank,$blank\"data\"$blank:$blank{$blank\"username\"$blank:$blank\"a\"$blank,$blank\"password\":\"b\"$blank}$blank}"
+            assert read_as(200, .DynamicRole, body) == "a b"
+            assert read_as(200, .Kv, body) == "a b"
         }
     }
 }

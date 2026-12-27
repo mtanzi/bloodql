@@ -13,6 +13,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 import files
 import lab
@@ -69,9 +71,37 @@ class Quiet(http.server.ThreadingHTTPServer):
         pass
 
 
+class Slow(http.server.BaseHTTPRequestHandler):
+    """Passes on to the lab's Vault. A login is written down by its user once Vault has made it, and answered a while
+    later, so that a test can leave in between."""
+
+    def pass_on(self):
+        body = self.rfile.read(int(self.headers["Content-Length"] or 0)) if self.command != "GET" else None
+        headers = {name: value for name, value in self.headers.items() if name.lower().startswith("x-vault-")}
+        request = urllib.request.Request(f"http://127.0.0.1:{lab.VAULT_PORT}{self.path}", body, headers, method=self.command)
+        try:
+            with urllib.request.urlopen(request, timeout=20) as reply:
+                status, said = reply.status, reply.read()
+        except urllib.error.HTTPError as error:
+            status, said = error.code, error.read()
+        if self.command == "GET" and "/creds/" in self.path and status == 200:
+            with open(self.server.noted, "a") as f:
+                f.write(json.loads(said)["data"]["username"] + "\n")
+            time.sleep(1.5)
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(said)))
+        self.end_headers()
+        self.wfile.write(said)
+
+    do_GET = do_PUT = pass_on
+
+    def log_message(self, *arguments):
+        pass
+
+
 @contextlib.contextmanager
-def serving(ends="yes"):
-    server = Quiet(("127.0.0.1", 0), StandIn)
+def serving(ends="yes", handler=StandIn):
+    server = Quiet(("127.0.0.1", 0), handler)
     server.seen, server.ends, server.numbers = [], ends, itertools.count(1)
     server.address = f"http://127.0.0.1:{server.server_address[1]}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -117,10 +147,10 @@ def inside(folder):
 def main():
     started()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home, serving() as plain, serving() as refusing, \
-            serving("no") as failing, serving("never") as stuck:
+            serving("no") as failing, serving("never") as stuck, serving(handler=Slow) as slow:
         folder = os.path.join(home, "settings")
         os.mkdir(folder, 0o700)
-        token, secrets, left = (os.path.join(home, name) for name in ("token", "secrets", "left"))
+        token, secrets, left, slow.noted = (os.path.join(home, name) for name in ("token", "secrets", "left", "noted"))
         with open(token, "w") as f:
             f.write(lab.VAULT_TOKEN)
         environment = {name: value for name, value in os.environ.items() if not name.startswith("VAULT_")}
@@ -128,7 +158,7 @@ def main():
             "BLOOD_NO_VERDICT_CACHE": "1", "BLOODQL_LEASE_TOKEN": token, "BLOODQL_LEASE_FOLDER": folder,
             "BLOODQL_LEASE_SECRETS": secrets, "BLOODQL_LEASE_LEFT": left, "BLOODQL_LEASE_PLAIN": plain.address,
             "BLOODQL_LEASE_REFUSING": refusing.address, "BLOODQL_LEASE_FAILING": failing.address,
-            "BLOODQL_LEASE_STUCK": stuck.address,
+            "BLOODQL_LEASE_STUCK": stuck.address, "BLOODQL_LEASE_SLOW": slow.address, "BLOODQL_LEASE_ASKED": slow.noted,
         })
         whole = tests(environment)
 

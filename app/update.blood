@@ -1691,7 +1691,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     let early = provide { bloodql.db.Engines } { bloodql.news.is_early(bloodql.db.program(), std.os.macos()) }
     if args.len() > 1 && args[0] == "mcp" && args[1] == "--http" { return provide { bloodql.db.Engines } { bloodql.agents.listen(bloodql.store.folder(early), args) } }
     if args.len() > 0 && args[0] == "mcp" {
-        provide { bloodql.db.Engines, bloodql.picture.Pictures } { bloodql.agents.serve(bloodql.store.folder(early), bloodql.store.downloads(bloodql.store.folder(early)), bloodql.store.home(), bloodql.timers.here(), args.len() > 1 && args[1] == "--gate") }
+        // The environment here is that of the agent program, so it does not say where the token of the person goes.
+        provide { bloodql.db.Engines, bloodql.picture.Pictures } { bloodql.db.Engines.vault_address_written(); bloodql.agents.serve(bloodql.store.folder(early), bloodql.store.downloads(bloodql.store.folder(early)), bloodql.store.home(), bloodql.timers.here(), args.len() > 1 && args[1] == "--gate") }
         return 0
     }
     // Hands every schedule to the system again, for a new computer or after the app has moved.

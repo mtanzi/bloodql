@@ -654,7 +654,9 @@ void flow_end(Flow *f, Result *r) {
     if (ok && !r->columns) ok = flow_fail(f, "This statement gave no rows to write.");
     ok = ok && (f->fd >= 0 || begin(f, r)) && (!f->form->end || f->form->end(f, r)) && flow_push(f);
     if (is_cross(f->path)) {
-        cross_wrote(f->path, ok ? NULL : r->error ? r->error : f->problem ? f->problem : "");
+        // What Vault's client says names where Vault is, and the other side of the copy would pass it on without its name.
+        bool vault = r->code && !strncmp(r->code, "vault-", 6);
+        cross_wrote(f->path, ok ? NULL : vault ? "Signing in with Vault did not work. Test connection says why." : r->error ? r->error : f->problem ? f->problem : "");
         f->fd = -1;
     }
     if (ok && f->fd >= 0 && fsync(f->fd) != 0) ok = flow_fail(f, "The file could not be written to the disk.");

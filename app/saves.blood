@@ -16,7 +16,7 @@ priv fn backup_step_of(session: u64, ticket: u64, work: [bloodql.db.Statement], 
     if !bloodql.db.backup(session, ticket, work) { fail RunFailed { why: "The backup could not be started." } }
     let done = bloodql.db.wait_for(session, ticket, ms)
     if done.status == .Ok { return done }
-    let why = done.failure.message.clone()
+    let why = bloodql.db.told_outside(done.failure)
     let again = done.status == .Lost
     bloodql.db.Engines.free(done.handle)
     fail RunFailed { why: if why == "" { "The backup took too long and was stopped." } else { why }, again }

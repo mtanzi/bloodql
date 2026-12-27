@@ -9,6 +9,7 @@
 #include "web.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -90,8 +91,15 @@ void vault_place_free(VaultWhere *w) {
     *w = (VaultWhere){ 0 };
 }
 
+// In `bloodql mcp` the environment is that of the agent program, so it does not say where the token goes. Set once, before
+// anything asks Vault.
+static bool address_is_written;
+
+void bql_vault_address_written(void) { address_is_written = true; }
+
 void vault_place(const VaultAsk *ask, VaultWhere *where) {
-    VaultEnv env = { getenv("VAULT_AGENT_ADDR"), getenv("VAULT_ADDR"), getenv("VAULT_NAMESPACE"), getenv("VAULT_CACERT"), getenv("HOME") };
+    VaultEnv env = { address_is_written ? NULL : getenv("VAULT_AGENT_ADDR"), address_is_written ? NULL : getenv("VAULT_ADDR"),
+                     getenv("VAULT_NAMESPACE"), getenv("VAULT_CACERT"), getenv("HOME") };
     settle(ask, &env, where);
 }
 
@@ -150,6 +158,26 @@ static bool token_shaped(const char *token) {
     return space && !p[1 + space];
 }
 
+// Whether somebody wrote a token where something else goes. Anything that begins as the newer tokens do counts, also one
+// that was cut short, and otherwise only a whole token. The form and this client both ask here.
+static bool token_written(const char *text) {
+    text += strspn(text, " \t\r\n");
+    if (!strncmp(text, "hvs.", 4) || !strncmp(text, "hvb.", 4) || !strncmp(text, "hvr.", 4)) return true;
+    size_t n = strlen(text);
+    while (n && strchr(" \t\r\n", text[n - 1])) n--;
+    char *one = copy_bytes((const uint8_t *)text, n);
+    bool yes = token_shaped(one);
+    secret_wipe(one);
+    return yes;
+}
+
+uint32_t bql_vault_token_written(const uint8_t *text, size_t len) {
+    char *one = copy_bytes(text, len);
+    bool yes = token_written(one);
+    secret_wipe(one);
+    return yes;
+}
+
 // The address of one secret. False when the path cannot be one.
 static bool secret_url(Buf *url, const char *address, const char *path) {
     size_t n = strlen(address);
@@ -181,8 +209,9 @@ static bool secret_url(Buf *url, const char *address, const char *path) {
 
 // The answer. All of it was checked to be JSON before anything is looked up in it.
 
+// The same blanks as `json_over` steps over, or the walk would stop where the check did not.
 static const char *blank(const char *p, const char *end) {
-    while (p < end && strchr(" \t\r\n", *p) && *p) p++;
+    while (p < end && isspace((unsigned char)*p)) p++;
     return p;
 }
 
@@ -193,13 +222,18 @@ static const char *member(const char *p, const char *end, const char *name) {
     if (p >= end || *p != '{') return NULL;
     for (p = blank(p + 1, end); p < end && *p == '"';) {
         const char *stop = json_over(p, end, 0);
+        if (!stop) return NULL;
         Buf key = { 0 };
         json_plain(&key, p + 1, (size_t)(stop - p) - 2);
         bool same = key.len == strlen(name) && !memcmp(key.data, name, key.len);
         free(key.data);
-        p = blank(blank(stop, end) + 1, end);
+        p = blank(stop, end);
+        if (p >= end) return NULL;
+        p = blank(p + 1, end);
         if (same) return p;
-        p = blank(json_over(p, end, 0), end);
+        const char *after = json_over(p, end, 0);
+        if (!after) return NULL;
+        p = blank(after, end);
         if (p < end && *p == ',') p = blank(p + 1, end);
     }
     return NULL;
@@ -209,6 +243,7 @@ static const char *member(const char *p, const char *end, const char *name) {
 static char *text_at(const char *p, const char *end) {
     if (!p || p >= end || *p != '"') return NULL;
     const char *stop = json_over(p, end, 0);
+    if (!stop) return NULL;
     Buf b = { 0 };
     json_plain(&b, p + 1, (size_t)(stop - p) - 2);
     char *out = b.len && b.len <= MOST_VALUE && !memchr(b.data, 0, b.len) ? copy_bytes((const uint8_t *)b.data, b.len) : NULL;
@@ -236,14 +271,12 @@ static void lease_of(const char *top, const char *end, VaultLogin *login) {
     login->renewable = false;
 }
 
-static bool is_token(const char *text) { return !strncmp(text, "hvs.", 4) || !strncmp(text, "hvb.", 4) || !strncmp(text, "hvr.", 4); }
-
 // Which keys of a KV secret did not give a login. Only their names are said, never a value. A token that was written
 // where a name goes is not repeated.
 static void say_missing(char *out, size_t room, const char *user_key, bool no_user, bool user_there, const char *password_key,
                         bool no_password, bool password_there) {
-    if (is_token(user_key)) user_key = "for the username";
-    if (is_token(password_key)) password_key = "for the password";
+    if (token_written(user_key)) user_key = "for the username";
+    if (token_written(password_key)) password_key = "for the password";
     if (no_user && no_password && !user_there && !password_there) snprintf(out, room, "The keys %.100s and %.100s were not found.", user_key, password_key);
     else {
         const char *key = no_user ? user_key : password_key;
@@ -288,8 +321,8 @@ static const char *understand(int code, int kind, const char *body, size_t len, 
     login->user = text_at(user, end);
     login->password = text_at(password, end);
     if (login->user && login->password) {
-        // Only the lease of a dynamic role is something to renew or end.
-        if (kind == VAULT_DYNAMIC) lease_of(body, end, login);
+        // The answer says whether there is something to renew or end, whatever type the connection names.
+        lease_of(body, end, login);
         return NULL;
     }
     if (kv) say_missing(missing, room, user_key, !login->user, user != NULL, password_key, !login->password, password != NULL);
@@ -328,12 +361,20 @@ typedef struct {
     int status;
     VaultLogin login;
     Result *said;
+    // Where it was asked, to give back a lease that comes after nobody waits.
+    VaultWhere where;
+    // A read that may make a database user. `sent` once the request is on its way, `unsure` when no whole answer came, and
+    // `told` when the caller has said that a user may remain.
+    bool makes_user, sent, unsure, told;
 } Job;
+
+#define MAY_REMAIN " A database user may remain until its time runs out."
 
 static void job_free(Job *j) {
     vault_forget(&j->login);
     secret_wipe(j->headers);
-    free(j->body);
+    secret_wipe(j->body);
+    vault_place_free(&j->where);
     free(j->url);
     free(j->ca);
     free(j->path);
@@ -353,7 +394,9 @@ static void talk(Job *j) {
     Result *why = result_new();
     char text[900], *body = NULL;
     const char *host = j->at.host;
-    if (!web_reach_trusting(&web.wire, &own, host, j->at.port, j->at.tls, *j->ca ? j->ca : "system", why)) {
+    // Without encryption nothing tells who answers, and `localhost` also leads to `::1`, where another program may listen.
+    const char *to = !j->at.tls && !strcmp(host, "localhost") ? "127.0.0.1" : host;
+    if (!web_reach_trusting(&web.wire, &own, to, j->at.port, j->at.tls, *j->ca ? j->ca : "system", why)) {
         if (why->code && !strcmp(why->code, "certificate")) {
             snprintf(text, sizeof text, "The certificate of Vault at %.255s is not trusted or is for another name. %s, and check the address.", host,
                      j->own_ca ? "Check that the CA certificate of this connection is the one of its CA" : "Name the file of its CA under CA certificate or in VAULT_CACERT");
@@ -367,8 +410,12 @@ static void talk(Job *j) {
         }
         goto out;
     }
+    pthread_mutex_lock(&j->lock);
+    j->sent = true;
+    pthread_mutex_unlock(&j->lock);
     if (!web_send(&web, &j->at, j->what == ASK_READ ? "GET" : "PUT", j->headers, j->body)) {
-        snprintf(text, sizeof text, "Vault at %.255s did not answer. Check the address and that Vault runs.", host);
+        j->unsure = true;
+        snprintf(text, sizeof text, "Vault at %.255s did not answer. Check the address and that Vault runs.%s", host, j->makes_user ? MAY_REMAIN : "");
         fail(j->said, "vault-unreachable", text);
     } else {
         // All the room at once, so no copy of the password stays behind while it grows. One byte more tells a long one.
@@ -380,6 +427,7 @@ static void talk(Job *j) {
         while (web.code != 204 && n <= MOST_ANSWER && (got = web_some(&web, body + n, MOST_ANSWER + 1 - n)) > 0) n += got;
         const char *name;
         char missing[300] = "";
+        j->unsure = web.code == 200 && !is_json(body, n);
         if (j->what == ASK_READ) {
             // A status without a login in it speaks for itself. One that was cut off is not JSON.
             name = understand(web.code, j->kind, body, n, j->user_key, j->password_key, &j->login, missing, sizeof missing);
@@ -405,6 +453,14 @@ out:
     pthread_mutex_destroy(&own.lock);
 }
 
+// Nobody waits for this answer any more. The lease it brought is given back before the login is forgotten.
+static void late(Job *j) {
+    if (j->login.lease) {
+        if (!vault_revoke(&j->where, j->login.lease)) vault_lost(j->path, false);
+    } else if (j->makes_user && j->unsure && !j->told) vault_lost(j->path, true);
+    vault_late_end();
+}
+
 static void *job_main(void *arg) {
     Job *j = arg;
     talk(j);
@@ -413,7 +469,10 @@ static void *job_main(void *arg) {
     bool left = j->left;
     pthread_cond_signal(&j->done);
     pthread_mutex_unlock(&j->lock);
-    if (left) job_free(j);
+    if (left) {
+        if (j->what == ASK_READ) late(j);
+        job_free(j);
+    }
     return NULL;
 }
 
@@ -449,8 +508,13 @@ static void wait_for_job(Session *s, Job *j, VaultLogin *login, int *status, Res
     }
     if (!j->over) {
         j->left = true;
+        // Counted from now, so that quitting waits for the answer and for giving its lease back.
+        if (j->what == ASK_READ) vault_late_begin();
+        bool remains = j->makes_user && j->sent && !vault_stopped(s);
+        j->told = remains;
         pthread_mutex_unlock(&j->lock);
-        fail(r, "vault-unreachable", "Vault took too long to answer. Check the address and that Vault runs.");
+        fail(r, "vault-unreachable", remains ? "Vault took too long to answer. Check the address and that Vault runs." MAY_REMAIN
+                                             : "Vault took too long to answer. Check the address and that Vault runs.");
         return;
     }
     pthread_mutex_unlock(&j->lock);
@@ -486,6 +550,8 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
     j->body = send ? copy_text(send) : NULL;
     j->path = copy_text(api_path);
     j->ca = copy_text(where->cacert);
+    j->where = (VaultWhere){ copy_text(where->address), copy_text(where->namespace_), copy_text(where->cacert), copy_text(where->token_file), where->own_ca };
+    j->makes_user = what == ASK_READ && (j->kind == VAULT_DYNAMIC || strstr(api_path, "/creds/"));
     Buf url = { 0 }, headers = { 0 };
     char *token = calloc(1, MOST_TOKEN);
     if (!token) abort();
@@ -493,7 +559,17 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
     j->url = url.data;
     const char *wrong;
     char text[900];
-    if (!*where->address) fail(r, "vault-address", "There is no address for Vault. Write one in the connection or set VAULT_ADDR.");
+    // A token written in a field would be said in a message about that field, or sent as part of an address.
+    if (token_written(where->address)) fail(r, "vault-address", "The address of Vault is written as a token. Write the address there, and keep the token in its file.");
+    else if (token_written(where->namespace_)) fail(r, "vault-address", "The Vault namespace is written as a token. Write the name of the namespace there.");
+    else if (token_written(where->token_file)) fail(r, "vault-token-file", "The Vault token file is written as a token. Write the path of the file that holds it.");
+    else if (token_written(where->cacert)) fail(r, "vault-certificate", "The CA certificate is written as a token. Write the path of the file of the CA.");
+    else if (token_written(api_path)) fail(r, "vault-path", "The secret path is written as a token. Write it like database/creds/shop.");
+    else if (token_written(j->user_key) || token_written(j->password_key))
+        fail(r, "vault-no-login", "A key name is written as a token. Write the name of the key in the secret.");
+    else if (!*where->address && address_is_written)
+        fail(r, "vault-address", "There is no address for Vault. It has to be written in the connection, under Sign in with, in Address. bloodql mcp takes none from VAULT_ADDR or VAULT_AGENT_ADDR.");
+    else if (!*where->address) fail(r, "vault-address", "There is no address for Vault. Write one in the connection or set VAULT_ADDR.");
     else if (!path) fail(r, "vault-path", "The secret path could not be read. Write it like database/creds/shop.");
     // A question mark or a number sign would cut the path off.
     else if (strpbrk(where->address, "?#") || !web_address(j->url, &j->at)) fail(r, "vault-address", "The address of Vault could not be read. Write it like https://vault.example.com:8200.");
@@ -503,9 +579,6 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
     else if (*where->cacert && !readable_file(where->cacert))
         fail(r, "vault-certificate", where->own_ca ? "The CA certificate of this connection could not be read. Check the path." : "The CA file in VAULT_CACERT could not be read. Check the path.");
     else if (!*where->token_file) fail(r, "vault-token-file", "There is no home folder to find the Vault token in. Name the token file in the connection.");
-    // A token written where its file goes would be said in the message about that file.
-    else if (is_token(where->token_file))
-        fail(r, "vault-token-file", "The Vault token file is written as a token. Write the path of the file that holds it.");
     else if ((wrong = read_token(where->token_file, token, MOST_TOKEN))) {
         snprintf(text, sizeof text, wrong, where->token_file);
         fail(r, "vault-token-file", text);
@@ -513,6 +586,10 @@ static int ask_vault(Session *s, const VaultWhere *where, const VaultAsk *ask, i
         snprintf(text, sizeof text, "The file %s does not hold a Vault token. Sign in with vault login again. A Vault on another computer is only sent a token as Vault makes them, such as one that begins with hvs.", where->token_file);
         fail(r, "vault-token-file", text);
     } else {
+        // All the room at once, so growing leaves no copy of the token behind.
+        headers.cap = strlen(token) + strlen(where->namespace_) + 128;
+        headers.data = calloc(1, headers.cap);
+        if (!headers.data) abort();
         web_say(&headers, "X-Vault-Request: true\r\nX-Vault-Token: ");
         web_say(&headers, token);
         web_say(&headers, "\r\n");
@@ -547,7 +624,10 @@ bool vault_login(Session *s, const VaultAsk *ask, VaultLogin *login, Result *r) 
 
 // `{"lease_id":"…"` and then `more`, which closes it.
 static char *about_lease(const char *lease, const char *more) {
-    Buf b = { 0 };
+    // All the room at once, so growing leaves no copy of the lease id behind.
+    Buf b = { .cap = 2 * strlen(lease) + strlen(more) + 32 };
+    b.data = calloc(1, b.cap);
+    if (!b.data) abort();
     web_say(&b, "{\"lease_id\":\"");
     for (const char *p = lease; *p; p++) {
         if (*p == '"' || *p == '\\') web_push(&b, "\\", 1);
@@ -569,7 +649,7 @@ int vault_renew(const VaultWhere *where, const char *lease, uint32_t increment, 
     if (how == 1) { *granted = said.duration; *renewable = said.renewable; }
     vault_forget(&said);
     result_drop(r);
-    free(send);
+    secret_wipe(send);
     return how;
 }
 
@@ -580,7 +660,7 @@ bool vault_revoke(const VaultWhere *where, const char *lease) {
     Result *r = result_new();
     int status = ask_vault(NULL, where, NULL, ASK_REVOKE, "sys/leases/revoke", send, &said, r);
     result_drop(r);
-    free(send);
+    secret_wipe(send);
     return status == 204 || status == 200;
 }
 

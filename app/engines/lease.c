@@ -104,6 +104,27 @@ static void complain(const char *path) {
     snprintf(complaint, sizeof complaint, "Vault did not take back the login of %.60s. It ends by itself. Check that Vault runs and the token may revoke leases.", path);
 }
 
+void vault_late_begin(void) {
+    pthread_mutex_lock(&lock);
+    ending++;
+    pthread_mutex_unlock(&lock);
+}
+
+void vault_late_end(void) {
+    pthread_mutex_lock(&lock);
+    ending--;
+    pthread_cond_broadcast(&done);
+    pthread_mutex_unlock(&lock);
+}
+
+void vault_lost(const char *path, bool unknown) {
+    pthread_mutex_lock(&lock);
+    if (unknown) snprintf(complaint, sizeof complaint, "Vault did not answer when asked for %.60s. A database user may remain until its time runs out.", path);
+    else complain(path);
+    pthread_mutex_unlock(&lock);
+    session_wake();
+}
+
 static void *end_main(void *arg) {
     Ending *e = arg;
     bool ended = vault_revoke(&e->where, e->lease);

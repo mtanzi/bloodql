@@ -180,7 +180,7 @@ priv fn notifications(mut s: Server, args: std.json.Value) -> str needs { bloodq
     // It ends by itself only when something is wrong, and otherwise after the time that was asked for.
     let raw = bloodql.db.wait_for(session, ticket, seconds * 1000)
     let heard = bloodql.db.said(session)
-    let (status, why) = (raw.status, raw.failure.message.clone())
+    let (status, why) = (raw.status, bloodql.db.told_outside(raw.failure))
     bloodql.db.Engines.free(raw.handle)
     bloodql.db.Engines.close(session)
     if status == .Lost || status == .Error { fail No { why: if why == "" { "The connection was lost." } else { why } } }

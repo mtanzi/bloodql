@@ -21,6 +21,10 @@ extern service Engines {
     /// ends all of them, and waits for a few seconds at most.
     fn vault_release(connection: [u8], window: u32, everyone: u32) = "bql_vault_release"
     fn vault_complaint(mut out: [u8]) -> i64 = "bql_vault_complaint"
+    /// Whether a text has the shape of a token of Vault, decided where the client of Vault is.
+    fn vault_token(text: [u8]) -> u32 = "bql_vault_token_written"
+    /// From now on the address of Vault comes from a connection alone, never from `VAULT_ADDR` or `VAULT_AGENT_ADDR`.
+    fn vault_address_written() = "bql_vault_address_written"
     /// For tests. How long a held login has left, a clock that moves on, and what is done with a login of an age.
     fn vault_left(connection: [u8]) -> i64 = "bql_vault_left"
     fn vault_later(seconds: u64) = "bql_vault_later"
@@ -263,6 +267,28 @@ pub struct Column { pub name: str, pub kind: str, pub kind_id: u32, pub table_id
 }
 
 pub struct Failure { pub message: str, pub code: str, pub hint: str, pub position: u32, pub statement: u64 }
+
+/// What a failure says outside the window, to an agent, the assistant, a note of a run, a log or a notification. What
+/// Vault's client says names where Vault is, which secret is read, the file of the token and who Vault signed in, so each
+/// of its failures has one sentence of its own here. The window shows the message itself to the person.
+pub fn told_outside(f: Failure) -> str {
+    if !std.text.starts_with(f.code, "vault-") { return f.message.clone() }
+    let out: str = match f.code {
+        "vault-address" => "The address of Vault is missing or cannot be used. It has to be written in the connection, under Sign in with."
+        "vault-unreachable" => "Vault could not be reached. Test connection in BloodQL says more."
+        "vault-certificate" => "The certificate of Vault could not be checked. The person can check the CA certificate in BloodQL."
+        "vault-token-file" => "The file with the Vault token could not be used. The person can sign in with vault login again."
+        "vault-token" => "Vault did not accept the token. The person can sign in with vault login again."
+        "vault-path" => "Vault has nothing at the secret path of this connection. The person can check the path and its type."
+        "vault-denied" => "Vault does not let the token read the secret of this connection. The person can ask for a policy that allows it."
+        "vault-no-login" => "The secret in Vault holds no login for this connection. The person can check it in BloodQL."
+        "vault-answer" => "The answer of Vault was not understood. Test connection in BloodQL says more."
+        "vault-login-refused" => "The database refused the login that came from Vault. The person can check the Vault role."
+        _ => "Signing in with Vault did not work. Test connection in BloodQL says more."
+    }
+    // The one thing of the message that has to be passed on.
+    if std.text.contains(f.message, "may remain") { "$out A database user may remain until its time runs out." } else { out }
+}
 
 /// A finished piece of work. Its rows stay on the C side until `free`.
 pub struct Outcome {

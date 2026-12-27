@@ -99,7 +99,7 @@ priv fn lease_said(secret: bloodql.connection.VaultSecret, body: str) -> str nee
     "$lease $seconds $renews"
 }
 
-test "VAULT-14 only the answer of a dynamic role has a lease" {
+test "VAULT-14 the answer says whether there is a lease, whatever the type says" {
     provide { bloodql.db.Engines } {
         let data = "\"data\":{\"username\":\"a\",\"password\":\"b\"}"
         assert lease_said(.DynamicRole, "{\"lease_id\":\"database/creds/shop/x1\",\"lease_duration\":3600,\"renewable\":true,$data}") == "database/creds/shop/x1 3600 true"
@@ -109,9 +109,12 @@ test "VAULT-14 only the answer of a dynamic role has a lease" {
                      "\"lease_id\":\"a/b\",", "\"lease_duration\":60,", "\"lease_id\":\"a\\nb\",\"lease_duration\":60,"] {
             assert lease_said(.DynamicRole, "{$part$data}") == " 0 false"
         }
-        // Whatever Vault says beside them, a static role and a KV secret are never renewed or ended.
-        assert lease_said(.StaticRole, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,$data}") == " 0 false"
-        assert lease_said(.Kv, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,\"data\":{$data}}") == " 0 false"
+        // A type that does not fit the path still follows the answer.
+        assert lease_said(.StaticRole, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,$data}") == "a/b 60 true"
+        assert lease_said(.Kv, "{\"lease_id\":\"a/b\",\"lease_duration\":60,\"renewable\":true,$data}") == "a/b 60 true"
+        // As Vault answers for a static role and a KV secret, with no lease.
+        assert lease_said(.StaticRole, "{\"lease_id\":\"\",\"lease_duration\":0,\"renewable\":false,$data}") == " 0 false"
+        assert lease_said(.Kv, "{\"lease_id\":\"\",\"lease_duration\":2764800,\"renewable\":false,$data}") == " 0 false"
     }
 }
 
@@ -227,6 +230,22 @@ test "VAULT-18 a lease that is over or cannot be renewed gives way to a new logi
     }
 }
 
+/// Asks for a login and leaves before the answer is there. Gives the user that Vault made, the one at `at` in `noted`.
+priv fn lease_abandon(connection: str, address: str, token_file: str, noted: str, at: u64) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let asking = bloodql.db.Engines.open(bloodql.db.Kind.Vault.number(), "", "", "", "", "")
+    assert bloodql.db.vault_login(asking, 1, connection, SHOP_ROLE, .DynamicRole, address, "", token_file)
+    let user = ""
+    for _ in 0..100 {
+        let users = std.text.split(std.sys.Fs.read_text(noted) catch { _ => "" }, "\n")
+        if users.len() > at + 1 { user = users[at].clone(); break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    bloodql.db.Engines.close(asking)
+    lease_release(connection)
+    assert user != ""
+    user
+}
+
 @tag("lab")
 test "VAULT-19 disconnecting, changing and removing a connection take the database user away" {
     provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
@@ -271,6 +290,19 @@ test "VAULT-19 disconnecting, changing and removing a connection take the databa
             std.sys.Clock.sleep(std.time.millis(200))
             assert lease_left("hurried") == -1
         }
+
+        // A login that comes after nobody waits for it is given back. The stand-in passes on to the lab's Vault, notes
+        // the user it made and answers a while later.
+        let slow = lease_told("BLOODQL_LEASE_SLOW")
+        let noted = lease_told("BLOODQL_LEASE_ASKED")
+        let gone = lease_abandon("abandoned", slow, token, noted, 0)
+        assert lease_exists(gone)
+        assert lease_removed(gone)
+        assert lease_left("abandoned") == -1
+        // Quitting before the answer is here waits for it.
+        let last = lease_abandon("abandoned-at-quit", slow, token, noted, 1)
+        bloodql.db.Engines.finish()
+        assert !lease_exists(last)
 
         // Quitting ends all of them, and has done so when it is over.
         let a = lease_take("quit-a", SHOP_ROLE, .DynamicRole, LEASE_VAULT, token)
@@ -349,5 +381,24 @@ test "VAULT-22 no token and no password is in any file the app saves" {
         assert bloodql.store.save(folder, s.connections)
         bloodql.db.Engines.finish()
         lease_note([got])
+    }
+}
+
+@tag("lab")
+test "VAULT-55 a lease is held, renewed and ended whatever the type of the secret says" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let token = lease_told("BLOODQL_LEASE_TOKEN")
+        // The path of a dynamic role, saved as a static role and as a KV secret.
+        for (name, secret) in [("as-static", bloodql.connection.VaultSecret.StaticRole), ("as-kv", .Kv)] {
+            let one = lease_take(name, BRIEF_ROLE, secret, LEASE_VAULT, token)
+            assert one.why == "" && one.lease != "" && lease_left(name) > 0
+            // Into the last third of its six seconds, where it is renewed.
+            bloodql.db.Engines.vault_later(5)
+            let two = lease_take(name, BRIEF_ROLE, secret, LEASE_VAULT, token)
+            assert two.why == "" && two.user == one.user && lease_left(name) > 3_000
+            lease_release(name)
+            assert lease_removed(one.user)
+            lease_note([one])
+        }
     }
 }

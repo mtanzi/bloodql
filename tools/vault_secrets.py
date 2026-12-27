@@ -1,4 +1,5 @@
-"""Looks for the Vault token and for every fetched password in all that the program writes and says.
+"""Looks for the Vault token and for every fetched password in all that the program writes and says, and for where Vault is
+in all that an agent or a log gets.
 
 A stand-in in front of the lab's Vault passes every request on and notes each password that comes back, so that also the
 ones of dynamic roles are known. For some paths it answers by itself, with the token and a password in the body, which no
@@ -121,6 +122,10 @@ def main():
         saved.append(connection("unnamed", "kv1/shop", "kv", vault.address, token).rstrip("\n")
                      + '\nvault_username_key = "username"\nvault_password_key = "private-pass-key"\n\n')
         failing += [("keyfile",), ("pasted",), ("unnamed",)]
+        # A token file that is not there, and a Vault that is not there. Both messages for the person say where.
+        saved.append(connection("lost", "database/creds/shop-reader", "dynamic-role", vault.address, f"{away}/private-token"))
+        saved.append(connection("closed", "database/creds/shop-reader", "dynamic-role", "http://127.0.0.1:1", token))
+        failing += [("lost",), ("closed",)]
 
         env = {name: value for name, value in os.environ.items() if not name.startswith("VAULT_")}
         env.update(BLOODQL_HOME=f"{home}/config", XDG_CONFIG_HOME=f"{home}/xdg", HOME=home)
@@ -131,7 +136,7 @@ def main():
         with open(f"{home}/config/connections.toml", "w") as f:
             f.write("".join(saved))
         with open(f"{home}/config/schedules.toml", "w") as f:
-            for name in ("vaulted", "echo403", "refused"):
+            for name in ("vaulted", "echo403", "refused", "lost", "closed"):
                 f.write(f'[[schedule]]\nid = "{name}"\nquery = "Who"\nconnection = "{name}"\ncron = "0 9 * * *"\n'
                         'tell = "always"\nthen = "keep"\nform = "csv"\n\n')
         with open(f"{home}/config/connections.toml") as f:
@@ -144,8 +149,7 @@ def main():
             return done
 
         asked = program("query", "Who", "--on", "vaulted")
-        for name in ("vaulted", "echo403", "refused"):
-            program("run", name)
+        ran = [program("run", name) for name in ("vaulted", "echo403", "refused", "lost", "closed")]
 
         def about(name, **more):
             return {"connection": name, "reason": "A check", **more}
@@ -169,6 +173,7 @@ def main():
         calls["plan"] = ("plan_schema", {"file": token})
         calls["find"] = ("find_connections", {"path": token})
         calls["history"] = ("list_history", {})
+        calls["schedules"] = ("list_schedules", {})
         lines = [{"jsonrpc": "2.0", "id": 0, "method": "initialize",
                   "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "vault", "version": "1"}, "capabilities": {}}}]
         lines += [{"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
@@ -213,6 +218,21 @@ def main():
         found += [(path, PASTED) for path, what in written.items() if PASTED.encode() in what and not path.endswith("connections.toml")]
         files.check("VAULT-32", "No token and no password is in a log, a saved file or a message", not found,
                     [path for path, _ in found])
+
+        # What an agent is told, what is written down, and what a schedule says, which its notification says too. The
+        # terminal of `query` is the person's own, and the connections are where these are written.
+        outside = {path: what for path, what in written.items()
+                   if os.path.basename(path) == "agents.log" or f"{os.sep}runs{os.sep}" in path}
+        # These two were given the folder by the agent itself, so their answers repeat it.
+        outside.update({f"answer to {name}": text.encode() for name, text in said.items() if name not in ("plan", "find")})
+        outside["what the schedules printed"] = "".join(one.stdout + one.stderr for one in ran).encode()
+        places = [vault.address.removeprefix("http://"), "127.0.0.1:1/", "127.0.0.1:1 ", away, "private-token", "id_rsa",
+                  "database/creds", "database/static-creds", "secret/data", "kv1/shop"]
+        told = [(path, one) for path, what in outside.items() for one in places if one.encode() in what]
+        noted = sum(f"{os.sep}runs{os.sep}" in path and path.endswith(".tsv") for path in outside)
+        files.check("VAULT-50", "No agent and no log is told where Vault is, which secret is read or where the token file is",
+                    noted >= 5 and "Vault" in said["ask lost"] and "Vault" in said["schedules"] and not told,
+                    (noted, told, said["ask lost"], said["schedules"]))
     return 1 if files.failed else 0
 
 

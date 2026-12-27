@@ -79,7 +79,7 @@ priv fn copy_table(mut s: Server, args: std.json.Value) -> str needs { bloodql.d
     noted(mut s, to, "-- copied ${full_name(source.schema, source.name)} from ${from.name} into ${full_name(table.schema, table.name)}", done.micros, done.affected, done.status == .Ok, done.affected > 0)
     if done.status == .Ok { took_out(s, from, "copied ${bloodql.rows_text(done.affected)} into ${to.name}", "select * from ${full_name(source.schema, source.name)}") }
     let status = done.status
-    let message = done.failure.message.clone()
+    let message = bloodql.db.told_outside(done.failure)
     let n = done.affected
     let left = done.written
     let fresh = bloodql.intake.fresh(done)

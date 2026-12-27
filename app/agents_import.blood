@@ -132,7 +132,7 @@ priv fn counts_told(done: bloodql.db.Outcome, same: bloodql.intake.Same) -> str 
     let fine = done.status == .Ok && done.rows == 1
     let fresh = if fine { bloodql.db.cell(done.handle, 0, 1) ?? "" } else { "" }
     let there = if fine { bloodql.db.cell(done.handle, 0, 2) ?? "" } else { "" }
-    let why = done.failure.message.clone()
+    let why = bloodql.db.told_outside(done.failure)
     bloodql.db.Engines.free(done.handle)
     if !fine { fail No { why } }
     let one = there == "1"
@@ -232,7 +232,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     let what = if sql { "-- ran ${l.how.path}" } else { "-- imported ${l.how.path} into ${full_name(table.schema, table.name)}" }
     noted(mut s, c, what, done.micros, done.affected, done.status == .Ok, done.affected > 0)
     let status = done.status
-    let message = done.failure.message.clone()
+    let message = bloodql.db.told_outside(done.failure)
     let n = done.affected
     let left = done.written
     let fresh = bloodql.intake.fresh(done)

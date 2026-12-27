@@ -26,10 +26,10 @@ fn no_vault(args: std.json.Value) fails { No } {
     if asks_vault(text_of(args, "link")) { fail No { why: VAULT_IS_YOURS.clone() } }
 }
 
-/// What a failure says to an agent. What the client of Vault adds names the keys of a secret, which are the person's own
-/// like its other settings.
+/// What a failure says to an agent. What the client of Vault says names where Vault is, and what it adds names the keys
+/// of a secret, which are the person's own like its other settings.
 fn failure_words(f: bloodql.db.Failure) -> str {
-    if f.hint == "" || std.text.starts_with(f.code, "vault-") { f.message.clone() } else { "${f.message} ${f.hint}" }
+    if f.hint == "" || std.text.starts_with(f.code, "vault-") { bloodql.db.told_outside(f) } else { "${f.message} ${f.hint}" }
 }
 
 /// A connection with what an agent wants to be different.
@@ -571,7 +571,43 @@ test "VAULT-42 an agent reads neither the CA certificate nor the key names, also
         for one in ["private-ca", "private-user-key", "private-pass-key", "secret/data/shop"] { assert !std.text.contains(said, one) }
     } }
     let vault = bloodql.db.Failure { message: "No login.", code: "vault-no-login", hint: "The key private-pass-key was not found.", position: 0, statement: 0 }
-    assert failure_words(vault) == "No login."
+    assert failure_words(vault) == "The secret in Vault holds no login for this connection. The person can check it in BloodQL."
     let other = bloodql.db.Failure { message: "No column.", code: "42703", hint: "Do you mean name?", position: 0, statement: 0 }
     assert failure_words(other) == "No column. Do you mean name?"
+}
+
+test "VAULT-50 an agent and its log get one sentence for a failure of Vault, and nothing of where Vault is" {
+    for code in ["vault-address", "vault-unreachable", "vault-certificate", "vault-token-file", "vault-token", "vault-path", "vault-denied", "vault-no-login", "vault-answer", "vault-login-refused"] {
+        let f = bloodql.db.Failure { message: "Vault at private.example.com has nothing at database/creds/private for v-token-user in /home/ana/private.", code: code.clone(), hint: "", position: 0, statement: 0 }
+        let said = bloodql.db.told_outside(f)
+        assert std.text.contains(said, "Vault") && !std.text.contains(said, "private") && !std.text.contains(said, "v-token-user")
+        assert !std.text.contains(said, "may remain")
+    }
+    let silent = bloodql.db.Failure { message: "Vault at private.example.com did not answer. A database user may remain until its time runs out.", code: "vault-unreachable", hint: "", position: 0, statement: 0 }
+    assert std.text.contains(bloodql.db.told_outside(silent), "may remain") && !std.text.contains(bloodql.db.told_outside(silent), "private")
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_agent")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        std.sys.Fs.write("$dir/token", std.bytes.of_str("a-token"))?
+        // One fails at the token file, whose path the message has, and one at a Vault that is not there.
+        let lost = bloodql.connection.Connection { id: "l", name: "Lost", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, agents: .ReadOnly, access: .Ask, from_vault: true,
+                                                   vault_path: "database/creds/private-role", vault_address: "http://127.0.0.1:1", vault_token_file: "$dir/private-token" }
+        let away = lost.clone()
+        away.id = "a"
+        away.name = "Away"
+        away.vault_token_file = "$dir/token"
+        assert bloodql.store.save(dir, [lost.clone(), away.clone()])
+        let s = Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }
+        let all = ""
+        for (name, want) in [("Lost", "The file with the Vault token could not be used"), ("Away", "Vault could not be reached")] {
+            for (tool, more) in [("run_query", ",\"sql\":\"select 1\""), ("test_connection", ""), ("list_tables", "")] {
+                let said = answer(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"connection\":\"$name\"$more}}}")
+                assert "$name $tool ${std.text.contains(said, want)}" == "$name $tool true"
+                all.push(said)
+            }
+        }
+        let log = std.sys.Fs.read_text("$dir/agents.log")?
+        assert std.text.contains(log, "Vault could not be reached")
+        for one in [dir.clone(), "private-token", "private-role", "127.0.0.1"] { assert !std.text.contains(all, one) && !std.text.contains(log, one) }
+    } }
 }

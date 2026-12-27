@@ -473,7 +473,9 @@ fn errand_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
         if done.status == .Lost { bloodql.db.Engines.close(s.asker.data); s.asker.data = 0 }
         if e.name == "measure_schema" && kind == .Sqlite && done.status != .Lost { let text = size_guess(s, hidden); call_done(mut s, e.call, text, false); asker_calls(mut s); return }
         let known = "$sql ${bloodql.asking.arg(args, "code")}"
-        let why = bloodql.asking.without_names(bloodql.asking.without_values("${done.failure.message}${if done.failure.hint == "" { "" } else { "\n${done.failure.hint}" }}", known, s.map.whole), hidden, s.map.whole)
+        // The words go to the provider of the model, so those of Vault stay here.
+        let vaulted = std.text.starts_with(done.failure.code, "vault-")
+        let why = bloodql.asking.without_names(bloodql.asking.without_values("${bloodql.db.told_outside(done.failure)}${if done.failure.hint == "" || vaulted { "" } else { "\n${done.failure.hint}" }}", known, s.map.whole), hidden, s.map.whole)
         let what = if e.name == "show_board" { "This query of the board is wrong.\n${e.list[e.at].sql}\n" } else { "" }
         call_done(mut s, e.call, "$what$why", true)
         asker_calls(mut s)
@@ -626,4 +628,29 @@ fn asker_tables(s: State, turn: u64) -> Vec<u64> {
         if steps.len() <= 4 { for k in steps { add_once(mut found, d.links[k].from); add_once(mut found, d.links[k].to) } }
     }
     found
+}
+
+test "VAULT-50 the assistant is told of a failure of Vault without where Vault is" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-told")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = bloodql.connection.Connection { id: "told", name: "Shop", host: "127.0.0.1", port: "1", database: "shop", tls: .Off, from_vault: true,
+                                                vault_path: "database/creds/shop", vault_address: "http://127.0.0.1:1", vault_token_file: "$dir/private-token-file" }
+        let session = c.open("")
+        defer bloodql.db.Engines.close(session)
+        assert bloodql.db.run(session, 7, .Read, 1, [bloodql.db.Statement.of("select 1")])
+        let done = bloodql.db.wait_for(session, 7, 60_000)
+        assert done.failure.code == "vault-token-file" && std.text.contains(done.failure.message, "private-token-file")
+        let s = State { folder: dir.clone() }
+        s.current = .Some(c.clone())
+        s.asker.talk.turns.push(bloodql.asking.Turn { calls: [bloodql.asking.Call { id: "1", name: "read_rows", args: "{\"sql\":\"select 1\"}" }] })
+        // The round it would start after this one does not happen, so no model is asked.
+        s.asker.rounds = MOST_ROUNDS - 1
+        s.asker.errand = .Some(Errand { call: 0, name: "read_rows", ticket: 7 })
+        errand_came(mut s, done)
+        let told = s.asker.talk.turns[0].calls[0].result ?? ""
+        assert std.text.contains(told, "The file with the Vault token could not be used")
+        assert !std.text.contains(told, "private-token-file") && !std.text.contains(told, dir)
+        bloodql.db.Engines.free(done.handle)
+    }
 }

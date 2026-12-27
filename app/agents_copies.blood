@@ -13,7 +13,7 @@ priv fn does(mut s: Server, session: u64, sql: str) -> str needs { bloodql.db.En
     s.ticket += 1
     if !bloodql.db.run(session, s.ticket, .Plain, 0, [bloodql.db.Statement.of(sql)]) { return "The database could not be reached." }
     let done = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
-    let out = if done.status == .Ok { "" } else { done.failure.message.clone() }
+    let out = if done.status == .Ok { "" } else { bloodql.db.told_outside(done.failure) }
     bloodql.db.Engines.free(done.handle)
     out
 }
@@ -81,7 +81,7 @@ priv fn copy_tables(mut s: Server, args: std.json.Value) -> str needs { bloodql.
         let done = bloodql.db.wait_for(writes, s.ticket, LONG_PATIENCE)
         if done.status != .Ok { bloodql.db.Engines.cancel(reads, s.ticket - 1) }
         micros += done.micros
-        if done.status != .Ok { wrong = "${c.source.name} did not go in. ${if done.status == .Stopped { "It took longer than ten minutes." } else { done.failure.message }}${misfits_told(done, bloodql.intake.How { path: "", form: 7 })}" }
+        if done.status != .Ok { wrong = "${c.source.name} did not go in. ${if done.status == .Stopped { "It took longer than ten minutes." } else { bloodql.db.told_outside(done.failure) }}${misfits_told(done, bloodql.intake.How { path: "", form: 7 })}" }
         else { rows += done.affected; left += done.written; done_tables += 1; noted(mut s, to, "-- copied ${full_name(schema, c.source.name)} from ${from.name} into ${full_name(place, c.table.name)}", done.micros, done.affected, true, done.affected > 0) }
         bloodql.db.Engines.free(done.handle)
         if wrong != "" { break }

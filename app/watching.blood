@@ -153,7 +153,9 @@ fn folder_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.s
         let was = if saved is .Some(i) { s.connections[i].begins.clone() } else { "" }
         let ruled = if saved is .Some(i) { s.connections[i].rules != c.rules } else { c.rules.len() > 0 }
         let page: Page = if c.begins != was { .Session } else if ruled { .Columns } else { .Server }
-        s.form = .Some(Form { c: move c, page, saved, theirs: saved is .Some(_), from: .Some(move r) })
+        let f = Form { c: move c, page, saved, theirs: saved is .Some(_), from: .Some(move r) }
+        without_vault(s, mut f)
+        s.form = .Some(move f)
     } else if s.form is .Some(f) {
         // The agent gave up waiting. What it filled in may still be useful.
         if f.from is .Some(r) {

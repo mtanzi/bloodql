@@ -2,6 +2,7 @@
 #include "web.h"
 
 #include <ctype.h>
+#include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,7 +114,10 @@ bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
 }
 
 bool web_send(Web *web, const Address *a, const char *method, const char *more, const char *body) {
-    Buf b = { 0 };
+    // All the room at once, so growing leaves no copy of a key behind.
+    Buf b = { .cap = strlen(more) + (body ? strlen(body) : 0) + a->path_len + 1024 };
+    b.data = calloc(1, b.cap);
+    if (!b.data) abort();
     char head[120], line[8192];
     web_say(&b, method);
     web_say(&b, " ");
@@ -132,8 +136,8 @@ bool web_send(Web *web, const Address *a, const char *method, const char *more, 
     if (body) web_say(&b, body);
     web->code = 0;
     bool sent = wire_send(&web->wire, b.data, b.len);
-    // The headers may hold a key.
-    memset(b.data, 0, b.len);
+    // The headers may hold a key, and the body the id of a lease.
+    OPENSSL_cleanse(b.data, b.cap);
     free(b.data);
     while (sent && web_line(&web->wire, line, sizeof line)) {
         int code = 0;

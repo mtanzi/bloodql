@@ -154,8 +154,8 @@ pub fn Connection.leave_vault(mut c: Connection) {
     c.vault_password_key = ""
 }
 
-/// Whether somebody pasted a token of Vault where the path of its file goes. It would be saved and said in messages.
-pub fn is_vault_token(text: str) -> bool { std.text.starts_with(text, "hvs.") || std.text.starts_with(text, "hvb.") || std.text.starts_with(text, "hvr.") }
+/// Whether somebody pasted a token of Vault where something else goes. It would be saved and said in messages.
+pub fn is_vault_token(text: str) -> bool needs { bloodql.db.Engines } { bloodql.db.Engines.vault_token(text) == 1 }
 
 /// Which level the settings make together. That nothing may be changed fits every level.
 pub fn Connection.level(c: Connection) -> Level {
@@ -301,11 +301,12 @@ pub fn Connection.place(c: Connection) -> str {
 }
 
 /// What is missing or cannot work, or nothing when it is ready to use.
-pub fn Connection.problem(c: Connection) -> Option<str> {
+pub fn Connection.problem(c: Connection) -> Option<str> needs { bloodql.db.Engines } {
     if bloodql.rules.problem(c.rules) is .Some(why) { return .Some(why.clone()) }
     if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
     if c.from_vault && is_vault_token(c.vault_token_file) { return .Some("The token file is the path of the file with the token. Do not write the token itself.") }
     if c.from_vault && (is_vault_token(c.vault_ca) || is_vault_token(c.vault_user_key) || is_vault_token(c.vault_password_key)) { return .Some("The CA certificate is a path and a key is a name. Do not write a token of Vault there.") }
+    if c.from_vault && (is_vault_token(c.vault_path) || is_vault_token(c.vault_address) || is_vault_token(c.vault_namespace)) { return .Some("The secret path, the address and the namespace take no token. The token stays in its file, under Token file.") }
     if c.port != "" {
         let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
         if port == 0 || port > 65535 { return .Some("The port is a number from 1 to 65535.") }
