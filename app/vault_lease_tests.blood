@@ -428,3 +428,75 @@ test "VAULT-55 a lease is held, renewed and ended whatever the type of the secre
         }
     }
 }
+
+/// What there is to say about a lease or the token, once there is something, or nothing after a while.
+priv fn lease_heard(tries: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    for _ in 0..tries {
+        let said = bloodql.db.vault_complaint()
+        if said != "" { return said }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    ""
+}
+
+/// How many renewals the stand-in that keeps count was asked for.
+priv fn lease_renewals() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let all = std.sys.Fs.read_text(lease_told("BLOODQL_LEASE_RENEWALS")) catch { _ => "" }
+    std.text.split(all, "\n").len() - 1
+}
+
+priv fn lease_token(name: str, text: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = "${lease_told("BLOODQL_LEASE_HOME")}/$name"
+    std.sys.Fs.write("$path", std.bytes.of_str(text)) catch { _ => assert false }
+    path
+}
+
+@tag("lab")
+test "VAULT-72 a refused renewal is said once and tried again after a new token" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let vault = lease_told("BLOODQL_LEASE_UNRENEWABLE")
+        let token = lease_token("renewing-token", "first")
+        let keeper = lease_keep("unrenewable", "database/creds/fake", token, vault)
+        let _ = bloodql.db.vault_complaint()
+        bloodql.db.Engines.vault_later(3_550)
+        let said = lease_heard(100)
+        assert std.text.contains(said, "would not renew") && std.text.contains(said, "database/creds/fake")
+        assert lease_renewals() == 1
+        bloodql.db.Engines.vault_later(1)
+        assert lease_heard(10) == "" && lease_renewals() == 1
+        // As `vault login` leaves it.
+        let _ = lease_token("renewing-token", "second-token")
+        for _ in 0..100 {
+            if lease_renewals() == 2 { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        assert lease_renewals() == 2 && lease_heard(5) == ""
+        bloodql.db.Engines.close(keeper)
+        lease_release("unrenewable")
+    }
+}
+
+@tag("lab")
+test "VAULT-73 a token that ends soon is said before it does, and is not renewed" {
+    provide { bloodql.db.Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs } {
+        let vault = lease_told("BLOODQL_LEASE_UNRENEWABLE")
+        let _ = bloodql.db.vault_complaint()
+        let lasting = lease_keep("lasting", "database/creds/fake", lease_token("lasting-token", "for-good"), vault)
+        assert lease_heard(10) == ""
+        bloodql.db.Engines.close(lasting)
+        lease_release("lasting")
+        let short = lease_keep("short", "database/creds/fake", lease_token("short-token", "short"), vault)
+        let said = lease_heard(100)
+        assert std.text.contains(said, "token ends in 5 minutes") && !std.text.contains(said, "short-token")
+        assert lease_heard(10) == ""
+        bloodql.db.Engines.close(short)
+        lease_release("short")
+        // Ten minutes before its end, and not before that.
+        let waning = lease_keep("waning", "database/creds/fake", lease_token("waning-token", "waning"), vault)
+        assert lease_heard(10) == ""
+        bloodql.db.Engines.vault_later(700)
+        assert std.text.contains(lease_heard(100), "token ends in 9 minutes")
+        bloodql.db.Engines.close(waning)
+        lease_release("waning")
+    }
+}

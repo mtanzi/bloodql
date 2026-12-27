@@ -267,7 +267,21 @@ pub struct Column { pub name: str, pub kind: str, pub kind_id: u32, pub table_id
     pub place: str = ""
 }
 
-pub struct Failure { pub message: str, pub code: str, pub hint: str, pub position: u32, pub statement: u64 }
+pub struct Failure { pub message: str, pub code: str, pub hint: str, pub position: u32, pub statement: u64
+    /// What to try, when `message` ends with it, or nothing.
+    pub advice: str = "" }
+
+/// Puts behind the message what to try when the database refused a login from Vault. The code of the engines says which,
+/// and it is added here alone.
+pub fn Failure.advise(mut f: Failure) {
+    f.advice = bloodql.vault_advice(f.code)
+    if f.advice != "" { f.message = "${f.message} ${f.advice}" }
+}
+
+/// The message without what to try, for a place that shows that on a line of its own.
+pub fn Failure.plain(f: Failure) -> str {
+    if f.advice == "" { f.message.clone() } else { f.message[0..f.message.len() - f.advice.len() - 1].clone() }
+}
 
 /// What a failure says outside the window, to an agent, the assistant, a note of a run, a log or a notification. What
 /// Vault's client says names where Vault is, which secret is read, the file of the token and who Vault signed in, so each
@@ -281,8 +295,11 @@ pub fn told_outside(f: Failure) -> str {
         "vault-token-file" => "The file with the Vault token could not be used. The person can sign in with vault login again."
         "vault-token" => "Vault did not accept the token. The person can sign in with vault login again."
         "vault-path" => "Vault has nothing at the secret path of this connection. The person can check the path and its type."
-        "vault-denied" => "Vault does not let the token read the secret of this connection. The person can ask for a policy that allows it."
+        "vault-denied" => "Vault does not let the token read the secret of this connection. The person can ask for a policy that allows it, or sign in with vault login again if the token has expired."
         "vault-no-login" => "The secret in Vault holds no login for this connection. The person can check it in BloodQL."
+        "vault-sealed" => "Vault is sealed or not ready. Somebody there has to unseal it."
+        "vault-busy" => "Vault takes no more requests right now. Trying again in a moment can work."
+        "vault-redirect" => "Vault sends on to another server, which BloodQL does not follow. The person can write the address of the active server."
         "vault-answer" => "The answer of Vault was not understood. Test connection in BloodQL says more."
         "vault-login-refused" => "The database refused the login that came from Vault. The person can check the Vault role."
         "vault-login-ended" => "The database refused a login from Vault that had worked before. Connecting again asks Vault for a new one."
@@ -469,7 +486,7 @@ pub fn take() -> Option<Outcome> needs { Engines } {
             table_column: Engines.column_number(h, at, 2)
         })
     }
-    .Some(Outcome {
+    let out = Outcome {
         session: Engines.number(h, 0)
         ticket: Engines.number(h, 1)
         status: match Engines.number(h, 2) { 0 => .Ok, 1 => .Error, 2 => .Stopped, _ => .Lost }
@@ -490,7 +507,9 @@ pub fn take() -> Option<Outcome> needs { Engines } {
         command: text { mut out => Engines.text(h, 3, mut out) }
         written: Engines.number(h, 13)
         handle: h
-    })
+    }
+    out.failure.advise()
+    .Some(move out)
 }
 
 /// Waits for one result. Only for tests and command line use, never for the window.

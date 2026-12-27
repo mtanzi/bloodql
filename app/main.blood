@@ -1314,6 +1314,8 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                         v.text("title", "You may not read this table", ink(mut v, 15.0, bloodql.theme.SANS_MEDIUM, t.ink))
                     }
                     middled(mut v, "text", problem_text(s), 460.0, center)
+                    let role = role_advice(s)
+                    if role != "" { middled(mut v, "role", role, 460.0, center) }
                     v.row("choices", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
                         if grant is .Some(sql) { if sql != "" { button(mut v, t, "grant", "Copy the grant", true, .CopyGrant) } }
                         button(mut v, t, "again", "Try again", false, .Reload)

@@ -577,7 +577,7 @@ test "VAULT-42 an agent reads neither the CA certificate nor the key names, also
 }
 
 test "VAULT-50 an agent and its log get one sentence for a failure of Vault, and nothing of where Vault is" {
-    for code in ["vault-address", "vault-unreachable", "vault-certificate", "vault-token-file", "vault-token", "vault-path", "vault-denied", "vault-no-login", "vault-answer", "vault-login-refused", "vault-login-ended"] {
+    for code in ["vault-address", "vault-unreachable", "vault-certificate", "vault-token-file", "vault-token", "vault-path", "vault-denied", "vault-no-login", "vault-sealed", "vault-busy", "vault-redirect", "vault-answer", "vault-login-refused", "vault-login-ended"] {
         let f = bloodql.db.Failure { message: "Vault at private.example.com has nothing at database/creds/private for v-token-user in /home/ana/private.", code: code.clone(), hint: "", position: 0, statement: 0 }
         let said = bloodql.db.told_outside(f)
         assert std.text.contains(said, "Vault") && !std.text.contains(said, "private") && !std.text.contains(said, "v-token-user")

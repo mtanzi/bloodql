@@ -22,12 +22,23 @@ fn grant_for(kind: bloodql.db.Kind, o: bloodql.catalog.Object, user: str, why: s
     "grant usage on schema ${bloodql.catalog.easy_name(kind, o.schema)} to $to;\n$table"
 }
 
-/// The grant for the open table, when a missing right is why it stays closed.
+/// A user that Vault made goes with its lease, so a grant to it would not last.
+priv const ROLE_GRANTS: str = "Vault makes this user and removes it again, so a grant to it does not last. Add the right to the creation statements of the Vault role, then disconnect and connect again."
+
+/// Whether the rights of who is signed in come from the role in Vault.
+fn vault_made(s: State) -> bool {
+    match s.current { .Some(c) => c.sign_in() == .Vault && c.vault_secret == .DynamicRole, .None => false }
+}
+
+/// What to do about a missing right, when it is not a grant.
+fn role_advice(s: State) -> str { if vault_made(s) && missing_grant(s) is .Some(_) { ROLE_GRANTS.clone() } else { "" } }
+
+/// The grant for the open table, when a missing right is why it stays closed. It is empty when there is none to offer.
 fn missing_grant(s: State) -> Option<str> {
     let .Some(i) = s.table else { return .None }
     let user = login_name(s)
     if s.problem == "" || !is_denied(kind_of(s), s.problem) { return .None }
-    .Some(grant_for(kind_of(s), s.has.objects[i], user, s.problem))
+    .Some(if vault_made(s) { "" } else { grant_for(kind_of(s), s.has.objects[i], user, s.problem) })
 }
 
 test "RIGHTS-01 a missing right is told apart from other errors, and the grant names the right thing" {
@@ -39,4 +50,20 @@ test "RIGHTS-01 a missing right is told apart from other errors, and the grant n
     assert grant_for(.Postgres, o, "read er", "permission denied for schema public") == "grant usage on schema public to \"read er\";\ngrant select on public.\"Pay slips\" to \"read er\";"
     assert std.text.ends_with(grant_for(.MySql, o, "reader", "command denied to user"), " to 'reader'@'%';")
     assert grant_for(.Postgres, o, "", "permission denied for table x") == ""
+}
+
+test "VAULT-70 a user that Vault made gets no grant, and the role is named in place of one" {
+    let s = State { folder: "" }
+    s.current = .Some(bloodql.connection.Connection { id: "v", name: "Shop", host: "db", from_vault: true, vault_path: "database/creds/shop" })
+    s.signed = "v-token-shop-reader-1"
+    s.has.objects.push(bloodql.catalog.Object { schema: "public", name: "pay" })
+    s.table = .Some(0)
+    s.problem = "permission denied for table pay"
+    assert missing_grant(s) == .Some("")
+    assert std.text.contains(role_advice(s), "creation statements of the Vault role") && !std.text.contains(role_advice(s), "v-token")
+    // A static role and a KV secret sign in as a user that stays.
+    for secret in [bloodql.connection.VaultSecret.StaticRole, .Kv] {
+        s.current = .Some(bloodql.connection.Connection { id: "v", name: "Shop", host: "db", from_vault: true, vault_path: "p", vault_secret: secret })
+        assert role_advice(s) == "" && std.text.contains(missing_grant(s) ?? "", "to \"v-token-shop-reader-1\";")
+    }
 }

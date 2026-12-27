@@ -19,6 +19,8 @@ enum { REUSE, RENEW, FETCH };
 enum { LINGER = 5000 };
 // The longest the keeper sleeps while something is held, in milliseconds. Its clock stands still while the computer does.
 enum { LONGEST_SLEEP = 5000 };
+// How long before the Vault token ends somebody is told, in seconds.
+enum { TOKEN_WARNING = 600 };
 
 typedef struct Held {
     struct Held *next;
@@ -43,6 +45,11 @@ typedef struct Held {
     bool busy;
     // It was ended while busy, so whoever is busy with it ends the lease.
     bool gone;
+    // Vault would not renew it. It is tried again when the token file has changed, and said only the first time.
+    bool refused, said_refused;
+    // The token file as it was last seen, and when to ask how long its token has, or -1 for not again.
+    uint64_t token;
+    int64_t look;
 } Held;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -55,8 +62,12 @@ static bool keeping, quitting, registered;
 static uint64_t serials;
 // Time that a test added to the clock.
 static int64_t ahead;
-// Why the last lease could not be ended, until a window has said it.
+// What a window has to say about a lease or the token, until it has.
 static char complaint[240];
+// The token file whose token was already said to end soon.
+static uint64_t warned;
+
+static void end_lease(const VaultWhere *where, const char *lease, const char *path);
 
 // Milliseconds that go on while the computer sleeps.
 static int64_t now(void) {
@@ -131,6 +142,13 @@ static VaultWhere where_copy(const VaultWhere *w) {
 // With the lock held.
 static void complain(const char *path) {
     snprintf(complaint, sizeof complaint, "Vault did not take back the login of %.60s. It ends by itself. Check that Vault runs and the token may revoke leases.", path);
+}
+
+void vault_end_lease(const VaultWhere *where, const char *lease, const char *path) {
+    pthread_mutex_lock(&lock);
+    if (!registered) { registered = true; atexit(vault_end_all); }
+    end_lease(where, lease, path);
+    pthread_mutex_unlock(&lock);
 }
 
 void vault_late_begin(void) {
@@ -238,13 +256,47 @@ static bool extend(Held *h) {
         h->login.renewable = renewable && (int64_t)granted * 1000 > margin(increment);
         return (int64_t)granted * 1000 > margin(increment);
     }
-    if (how < 0) h->login.renewable = false;
-    else h->retry = now() + margin(increment) / 4;
+    if (how < 0) {
+        h->login.renewable = false;
+        h->refused = true;
+        if (!h->said_refused) {
+            h->said_refused = true;
+            snprintf(complaint, sizeof complaint, "Vault would not renew the login of %.60s, so it ends with its lease. Run vault login again, or ask for a policy that may renew leases.", h->path);
+            session_wake();
+        }
+    } else h->retry = now() + margin(increment) / 4;
     return false;
 }
 
 static void sooner(int64_t *next, int64_t in) {
     if (*next < 0 || in < *next) *next = in < 0 ? 0 : in;
+}
+
+// Asks how long the token of a held login has, and says so when that is not long. Lets go of the lock meanwhile.
+static void look_at_token(Held *h) {
+    VaultWhere where = where_copy(&h->where);
+    uint64_t serial = h->serial, token = h->token;
+    // Not again while this is under way.
+    h->look = -1;
+    pthread_mutex_unlock(&lock);
+    int64_t asked = now();
+    uint32_t seconds = 0;
+    int how = vault_token_left(&where, &seconds);
+    vault_place_free(&where);
+    pthread_mutex_lock(&lock);
+    Held *still = by_serial(serial);
+    if (!still || still->token != token) return;
+    if (how == 0) still->look = now() + 60000;
+    if (how != 1 || !seconds) return;
+    if (seconds > TOKEN_WARNING) {
+        // Once more by then, since somebody may have made the token last longer.
+        still->look = asked + (int64_t)(seconds - TOKEN_WARNING) * 1000;
+    } else if (warned != token) {
+        warned = token;
+        uint32_t minutes = (seconds + 59) / 60;
+        snprintf(complaint, sizeof complaint, "The Vault token ends in %u %s, and the database logins it made end with it. Run vault login again.", minutes, minutes == 1 ? "minute" : "minutes");
+        session_wake();
+    }
 }
 
 // Renews what nears its end while a session has a share of it, so that the user of an open session stays, and ends what
@@ -253,7 +305,7 @@ static void *keep_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&lock);
     for (;;) {
-        Held *due = NULL;
+        Held *due = NULL, *ask = NULL;
         int64_t next = -1;
         for (Held *h = held, *then; h && !quitting; h = then) {
             then = h->next;
@@ -267,12 +319,29 @@ static void *keep_main(void *arg) {
                 else sooner(&next, h->idle - now());
                 continue;
             }
+            uint64_t token = vault_token_stamp(&h->where);
+            if (token != h->token) {
+                h->token = token;
+                h->look = 0;
+                if (h->refused) {
+                    h->refused = false;
+                    h->login.renewable = true;
+                    h->retry = 0;
+                }
+            }
+            // A new token file is noticed by looking.
+            sooner(&next, LONGEST_SLEEP);
+            if (h->look >= 0) {
+                if (now() >= h->look) { ask = h; break; }
+                sooner(&next, h->look - now());
+            }
             int what = step(left, h->login.duration, h->login.renewable);
             if (what == RENEW) {
                 if (now() >= h->retry) { due = h; break; }
                 sooner(&next, h->retry - now());
             } else if (what == REUSE && h->login.renewable) sooner(&next, left - margin(h->login.duration));
         }
+        if (ask) { look_at_token(ask); continue; }
         if (!due) {
             if (next < 0) pthread_cond_wait(&done, &lock);
             else wait_done(next < LONGEST_SLEEP ? next + 1 : LONGEST_SLEEP);
@@ -396,6 +465,9 @@ bool vault_hold(Session *s, const char *connection, const VaultAsk *ask, VaultLo
         }
         h->login = fresh;
         h->until = asked + (int64_t)fresh.duration * 1000;
+        h->token = vault_token_stamp(&h->where);
+        h->look = 0;
+        h->refused = false;
     } else if (h->login.user && h->until <= now()) {
         // It is over, so Vault has removed the user and there is nothing left to end.
         vault_forget(&h->login);

@@ -305,6 +305,11 @@ static bool is_version_2(const char *data, const char *end) {
 static const char *understand(int code, int kind, const char *body, size_t len, const char *user_key, const char *password_key,
                               VaultLogin *login, char *missing, size_t room) {
     if (len > MOST_ANSWER) return "vault-answer";
+    // Vault says these three clearly, so each has a name of its own. A standby sends on to the active server, and a redirect
+    // is never followed.
+    if (code == 503) return "vault-sealed";
+    if (code == 429) return "vault-busy";
+    if (code >= 300 && code < 400) return "vault-redirect";
     // Vault says `invalid token` for one that is wrong, expired or revoked, and only `permission denied` for a policy.
     if (code == 401) return "vault-token";
     if (code == 403) return strstr(body, "invalid token") || strstr(body, "bad token") ? "vault-token" : "vault-denied";
@@ -312,6 +317,8 @@ static const char *understand(int code, int kind, const char *body, size_t len, 
     if (code == 400 && strstr(body, "unknown role")) return "vault-path";
     if (code != 200 || !is_json(body, len)) return "vault-answer";
     const char *end = body + len, *data = member(body, end, "data");
+    // The lease first, so that one that came without a login can still be given back.
+    lease_of(body, end, login);
     if (!data || *data != '{') return "vault-answer";
     bool kv = kind == VAULT_KV;
     if (kv && is_version_2(data, end)) data = member(data, end, "data");
@@ -320,13 +327,12 @@ static const char *understand(int code, int kind, const char *body, size_t len, 
     const char *user = member(data, end, user_key), *password = member(data, end, password_key);
     login->user = text_at(user, end);
     login->password = text_at(password, end);
-    if (login->user && login->password) {
-        // The answer says whether there is something to renew or end, whatever type the connection names.
-        lease_of(body, end, login);
-        return NULL;
-    }
+    // The lease is held whatever type the connection names, since the answer says whether there is one.
+    if (login->user && login->password) return NULL;
     if (kv) say_missing(missing, room, user_key, !login->user, user != NULL, password_key, !login->password, password != NULL);
-    vault_forget(login);
+    secret_wipe(login->user);
+    secret_wipe(login->password);
+    login->user = login->password = NULL;
     return "vault-no-login";
 }
 
@@ -335,7 +341,10 @@ static void explain(Result *r, const char *name, int code, const char *host, con
     char why[700];
     if (!strcmp(name, "vault-token")) snprintf(why, sizeof why, "Vault did not accept the token, which may have expired. Sign in with vault login again.");
     else if (!strcmp(name, "vault-path")) snprintf(why, sizeof why, "Vault has nothing at %.200s. Check the secret path and its type.", path);
-    else if (!strcmp(name, "vault-denied")) snprintf(why, sizeof why, "Vault does not let this token read %.200s. Ask for a policy that allows it.", path);
+    else if (!strcmp(name, "vault-denied")) snprintf(why, sizeof why, "Vault does not let this token read %.200s. Ask for a policy that allows it, or sign in with vault login again if the token has expired.", path);
+    else if (!strcmp(name, "vault-sealed")) snprintf(why, sizeof why, "Vault at %.255s is sealed or not ready. Somebody there has to unseal it.", host);
+    else if (!strcmp(name, "vault-busy")) snprintf(why, sizeof why, "Vault at %.255s takes no more requests right now. Wait a moment and try again.", host);
+    else if (!strcmp(name, "vault-redirect")) snprintf(why, sizeof why, "Vault at %.255s sends on to another server, which BloodQL does not follow. Write the address of the active server.", host);
     else if (!strcmp(name, "vault-no-login") && renamed) snprintf(why, sizeof why, "The secret at %.200s has no login under the key names of this connection. Check the secret path, its type and the key names.", path);
     else if (!strcmp(name, "vault-no-login")) snprintf(why, sizeof why, "The secret at %.200s has no username and password. Check the secret path and its type.", path);
     else snprintf(why, sizeof why, "The answer of Vault at %.255s was not understood, with status %d. Check the address, the type of the secret and that Vault is unsealed.", host, code);
@@ -346,7 +355,7 @@ static void explain(Result *r, const char *name, int code, const char *host, con
 // so the caller stops waiting after `MOST_SECONDS` and the thread clears up behind itself.
 
 // What is asked for.
-enum { ASK_READ, ASK_RENEW, ASK_REVOKE };
+enum { ASK_READ, ASK_RENEW, ASK_REVOKE, ASK_LOOKUP };
 
 typedef struct {
     pthread_mutex_t lock;
@@ -413,7 +422,7 @@ static void talk(Job *j) {
     pthread_mutex_lock(&j->lock);
     j->sent = true;
     pthread_mutex_unlock(&j->lock);
-    if (!web_send(&web, &j->at, j->what == ASK_READ ? "GET" : "PUT", j->headers, j->body)) {
+    if (!web_send(&web, &j->at, j->what == ASK_READ || j->what == ASK_LOOKUP ? "GET" : "PUT", j->headers, j->body)) {
         j->unsure = true;
         snprintf(text, sizeof text, "Vault at %.255s did not answer. Check the address and that Vault runs.%s", host, j->makes_user ? MAY_REMAIN : "");
         fail(j->said, "vault-unreachable", text);
@@ -436,6 +445,12 @@ static void talk(Job *j) {
             bool json = web.code == 200 && n <= MOST_ANSWER && is_json(body, n);
             if (json) lease_of(body, end, &j->login);
             name = j->login.lease ? NULL : "vault-answer";
+        } else if (j->what == ASK_LOOKUP) {
+            // How many seconds the token has, where zero is for good.
+            const char *end = body + n;
+            const char *ttl = web.code == 200 && n <= MOST_ANSWER && is_json(body, n) ? member(member(body, end, "data"), end, "ttl") : NULL;
+            j->login.duration = number_at(ttl, end);
+            name = ttl ? NULL : "vault-answer";
         } else {
             name = web.code == 204 || web.code == 200 ? NULL : "vault-answer";
         }
@@ -520,6 +535,8 @@ static void wait_for_job(Session *s, Job *j, VaultLogin *login, int *status, Res
     pthread_mutex_unlock(&j->lock);
     *status = j->status;
     if (j->said->error) {
+        // A lease without a login is of no use to anybody, so it is given back.
+        if (j->what == ASK_READ && j->login.lease) vault_end_lease(&j->where, j->login.lease, j->path);
         fail(r, j->said->code, j->said->error);
         free(r->hint);
         r->hint = j->said->hint ? copy_text(j->said->hint) : NULL;
@@ -662,6 +679,29 @@ bool vault_revoke(const VaultWhere *where, const char *lease) {
     result_drop(r);
     secret_wipe(send);
     return status == 204 || status == 200;
+}
+
+int vault_token_left(const VaultWhere *where, uint32_t *seconds) {
+    VaultLogin said;
+    Result *r = result_new();
+    int status = ask_vault(NULL, where, NULL, ASK_LOOKUP, "auth/token/lookup-self", NULL, &said, r);
+    int how = status == 200 && !r->error ? 1 : status >= 400 && status < 500 && status != 429 ? -1 : 0;
+    *seconds = how == 1 ? said.duration : 0;
+    vault_forget(&said);
+    result_drop(r);
+    return how;
+}
+
+uint64_t vault_token_stamp(const VaultWhere *where) {
+    struct stat about;
+    if (stat(where->token_file, &about) != 0) return 0;
+#ifdef __APPLE__
+    struct timespec at = about.st_mtimespec;
+#else
+    struct timespec at = about.st_mtim;
+#endif
+    // Any change of the file changes this, which is all it is for.
+    return ((uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec) ^ ((uint64_t)about.st_ino << 20) ^ (uint64_t)about.st_size;
 }
 
 // The engine, for asking from a session. The statement is the path, and its values are the address, the namespace, the

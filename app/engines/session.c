@@ -504,8 +504,8 @@ char *session_user(const Session *s, const char *otherwise) {
     return s->user ? copy_text(s->user) : wire_setting(s->target, "user", otherwise);
 }
 
-// A login that Vault gave was not typed by anybody, so a refusal of it points at how Vault is set up. What the server
-// said follows, without where the library went. It names the user at most.
+// A login that Vault gave was not typed by anybody, so a refusal of it is told apart by its code, and the app adds what to
+// try. What the server said follows, without where the library went. It names the user at most.
 void session_refused(const Session *s, Result *r) {
     if (!s->vault || !r->error) return;
     const char *said = r->error, *fatal;
@@ -523,10 +523,8 @@ void session_refused(const Session *s, Result *r) {
     while (n && strchr(" .", said[n - 1])) n--;
     char why[1200];
     // The role is only to blame for a login that never worked.
-    snprintf(why, sizeof why, "The database refused %s. %c%.*s. %s", s->reused ? "a login from Vault that was used before" : "the login Vault gave",
-             n ? toupper((unsigned char)*said) : ' ', n ? n - 1 : 0, n ? said + 1 : "",
-             s->reused ? "Connect again, which asks Vault for a new one."
-                       : "Check that the database connection of the Vault role points at this server, and that its creation statements grant login and connect on this database.");
+    snprintf(why, sizeof why, "The database refused %s. %c%.*s.", s->reused ? "a login from Vault that was used before" : "the login Vault gave",
+             n ? toupper((unsigned char)*said) : ' ', n ? n - 1 : 0, n ? said + 1 : "");
     result_fail(r, r->status, why);
     free(r->code);
     r->code = copy_text(s->reused ? "vault-login-ended" : "vault-login-refused");

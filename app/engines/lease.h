@@ -23,6 +23,9 @@ void vault_refused(uint64_t share);
 // process exits, but not when another program takes its place.
 void vault_end_all(void);
 
+// Ends a lease that nobody will use, without waiting for Vault.
+void vault_end_lease(const VaultWhere *where, const char *lease, const char *path);
+
 // For an answer that nobody waits for any more. From `begin` to `end`, quitting waits for it as it does for a lease
 // that is being ended.
 void vault_late_begin(void);

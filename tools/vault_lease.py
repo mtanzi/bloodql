@@ -41,6 +41,8 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/auth/token/lookup-self":
+            return self.look_up()
         self.server.seen.append(("GET", self.path, None))
         time.sleep(self.server.delay)
         n = next(self.server.numbers)
@@ -59,10 +61,22 @@ class StandIn(http.server.BaseHTTPRequestHandler):
         else:
             self.answer(404, {"errors": []})
 
+    def look_up(self):
+        """A token that says `short` ends in 5 minutes. One that says `waning` has 20 minutes at the first question and
+        less than 9 at the next. Any other stands for good."""
+        token = self.headers.get("X-Vault-Token", "")
+        ttl = 300 if "short" in token else 0
+        if "waning" in token:
+            ttl = 1200 if next(self.server.looks) == 1 else 500
+        self.answer(200, {"data": {"ttl": ttl}})
+
     def do_PUT(self):
         said = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append(("PUT", self.path, said))
         if self.path == "/v1/sys/leases/renew":
+            if self.server.noted:
+                with open(self.server.noted, "a") as f:
+                    f.write(said["lease_id"] + "\n")
             self.answer(400, {"errors": ["lease is not renewable"]})
         elif self.server.ends == "never":
             time.sleep(15)
@@ -128,7 +142,7 @@ class Unrenewed(Slow):
 @contextlib.contextmanager
 def serving(ends="yes", handler=StandIn, delay=0):
     server = Quiet(("127.0.0.1", 0), handler)
-    server.seen, server.ends, server.numbers = [], ends, itertools.count(1)
+    server.seen, server.ends, server.numbers, server.looks = [], ends, itertools.count(1), itertools.count(1)
     server.delay, server.noted = delay, None
     server.address = f"http://127.0.0.1:{server.server_address[1]}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -212,10 +226,10 @@ def main():
         return shares()
     started()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home, serving() as plain, serving() as refusing, \
-            serving("no") as failing, serving("never") as stuck, serving(handler=Slow) as slow:
+            serving("no") as failing, serving("never") as stuck, serving(handler=Slow) as slow, serving() as unrenewable:
         folder = os.path.join(home, "settings")
         os.mkdir(folder, 0o700)
-        token, secrets, left, slow.noted = (os.path.join(home, name) for name in ("token", "secrets", "left", "noted"))
+        token, secrets, left, slow.noted, unrenewable.noted = (os.path.join(home, name) for name in ("token", "secrets", "left", "noted", "renewals"))
         with open(token, "w") as f:
             f.write(lab.VAULT_TOKEN)
         environment = {name: value for name, value in os.environ.items() if not name.startswith("VAULT_")}
@@ -223,7 +237,8 @@ def main():
             "BLOOD_NO_VERDICT_CACHE": "1", "BLOODQL_LEASE_TOKEN": token, "BLOODQL_LEASE_FOLDER": folder,
             "BLOODQL_LEASE_SECRETS": secrets, "BLOODQL_LEASE_LEFT": left, "BLOODQL_LEASE_PLAIN": plain.address,
             "BLOODQL_LEASE_REFUSING": refusing.address, "BLOODQL_LEASE_FAILING": failing.address,
-            "BLOODQL_LEASE_STUCK": stuck.address, "BLOODQL_LEASE_SLOW": slow.address, "BLOODQL_LEASE_ASKED": slow.noted,
+            "BLOODQL_LEASE_UNRENEWABLE": unrenewable.address, "BLOODQL_LEASE_RENEWALS": unrenewable.noted,
+            "BLOODQL_LEASE_HOME": home, "BLOODQL_LEASE_STUCK": stuck.address, "BLOODQL_LEASE_SLOW": slow.address, "BLOODQL_LEASE_ASKED": slow.noted,
         })
         whole = tests(environment)
 

@@ -43,6 +43,10 @@ class StandIn(http.server.BaseHTTPRequestHandler):
                 time.sleep(4.4)
                 self.wfile.write(body[at:at + piece])
                 self.wfile.flush()
+        elif self.path.endswith("/keys"):
+            # A role that gives something else than a login, with a lease all the same.
+            self.answer(200, json.dumps({"lease_id": "database/creds/keys/1", "lease_duration": 3600, "renewable": True,
+                                         "data": {"certificate": "a certificate"}}).encode())
         elif self.path.endswith("/silent"):
             time.sleep(15)
         else:
@@ -147,6 +151,13 @@ def main():
             files.check("VAULT-54", "Over plain HTTP localhost is 127.0.0.1, and nothing goes to another listener",
                         len(meant.seen) == 1 and not other.seen and not alone.seen and left.returncode != 0,
                         (meant.seen, other.seen, alone.seen, left.stderr))
+
+        save(connection("keys", "database/creds/keys", address, token))
+        stand_in.seen.clear()
+        keys = program("query", "Who", "--on", "keys")
+        ended = [body["lease_id"] for method, path, body in stand_in.seen if path == "/v1/sys/leases/revoke"]
+        files.check("VAULT-71", "A lease that comes without a user and a password is given back",
+                    keys.returncode != 0 and ended == ["database/creds/keys/1"], (keys.stderr, stand_in.seen))
 
         save(connection("slow", "database/creds/slow", address, token), connection("silent", "database/creds/silent", address, token))
         stand_in.seen.clear()

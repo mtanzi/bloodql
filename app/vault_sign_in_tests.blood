@@ -24,6 +24,20 @@ priv fn sign_answer(session: u64, ticket: u64, sql: str) -> (str, str, str) need
     (bloodql.db.cell(r.handle, 0, 0) ?? "", r.failure.code.clone(), r.failure.message.clone())
 }
 
+/// What the engine itself says of one statement, before anything is added to it here.
+priv fn sign_engine_words(session: u64, ticket: u64) -> str needs { bloodql.db.Engines } {
+    assert bloodql.db.run(session, ticket, .Read, 1, [bloodql.db.Statement.of("select 1")])
+    loop {
+        let h = bloodql.db.Engines.take()
+        if h == 0 { bloodql.db.Engines.wait(200); continue }
+        let room = [0u8; 2048]
+        let n = bloodql.db.Engines.text(h, 0, mut room)
+        bloodql.db.Engines.free(h)
+        assert n >= 0 && n <= 2048
+        break std.text.from_utf8_lossy(room[0..n.to_u64()])
+    }
+}
+
 priv fn sign_user(session: u64, ticket: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } {
     let (user, _code, why) = sign_answer(session, ticket, "select current_user from orders limit 1")
     assert why == ""
@@ -522,6 +536,9 @@ priv fn sign_refused(c: bloodql.connection.Connection, reason: str, folder: str)
     let session = c.open("")
     defer bloodql.db.Engines.close(session)
     let (value, code, why) = sign_answer(session, 1, "select 1")
+    // The engine says what happened and no more. What to try is added here, from the code.
+    let engine = sign_engine_words(session, 2)
+    assert std.text.starts_with(engine, "The database refused the login Vault gave. ") && !std.text.contains(engine, CHECK_ROLE)
     let got = sign_tried(c, "", folder)
     if code != LOGIN_REFUSED || !std.text.contains(why, reason) { std.sys.Stdio.eprintln("Expected $reason, got $code $why / ${got.said} ${got.advice}") }
     // The connect error, as the window and an agent show it.

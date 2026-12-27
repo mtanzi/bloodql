@@ -6,12 +6,17 @@ pub enum Stage { Vault, Way, Network, Encryption, SignIn, Start }
 
 pub struct Tried { name: str, ok: Option<bool> = .None }
 
-/// The code the engines give when the database refused a login that came from Vault, and the advice their message ends
-/// with. `session_refused` in the engines says the same words.
+/// The code the engines give when the database refused a login that came from Vault, and what to try then.
 pub const LOGIN_REFUSED: str = "vault-login-refused"
 /// The same for a login that had worked before, which the role is not to blame for.
 pub const LOGIN_ENDED: str = "vault-login-ended"
+pub const ASK_AGAIN: str = "Connect again, which asks Vault for a new one."
 pub const CHECK_ROLE: str = "Check that the database connection of the Vault role points at this server, and that its creation statements grant login and connect on this database."
+
+/// What to try after a refusal of a login from Vault, by its code, or nothing for another failure.
+pub fn vault_advice(code: str) -> str {
+    if code == LOGIN_REFUSED { CHECK_ROLE.clone() } else if code == LOGIN_ENDED { ASK_AGAIN.clone() } else { "" }
+}
 
 /// Where a connection stopped, from what the engine or the server said.
 fn stage_of(code: str, message: str) -> Stage {
@@ -74,7 +79,10 @@ fn vault_hint(c: bloodql.connection.Connection, code: str) -> str {
         "vault-token-file" => if c.vault_token_file == "" { "vault login writes the token to ~/.vault-token. A token that is kept elsewhere needs its file under Token file." } else { "vault login writes the token to ~/.vault-token. Empty the field Token file to read it there." }
         "vault-token" => "Run vault login in a terminal, with the same address and namespace, and test again."
         "vault-path" => "Try vault read with this path in a terminal. A KV version 2 secret has data after the name of its engine, as in secret/data/shop, and version 1 does not."
-        "vault-denied" => "The policy of the token needs to read this path. A dynamic role also needs to update sys/leases/renew and sys/leases/revoke."
+        "vault-denied" => "The policy of the token needs to read this path, or the token has expired. A dynamic role also needs to update sys/leases/renew and sys/leases/revoke."
+        "vault-sealed" => "Run vault status in a terminal. It says Sealed true until somebody unseals Vault."
+        "vault-busy" => "Wait a few seconds and test again. Whoever runs Vault sets how many requests it takes."
+        "vault-redirect" => "Under Address, write the address of the active server or of what stands before all of them. vault status calls it Active Node Address."
         "vault-no-login" => if c.vault_secret == .Kv { "Check Username key and Password key in this connection, and that Type fits the path." } else { "The keys have to be called username and password. Check that Type fits the path." }
         "vault-answer" => "Check that the address leads to Vault itself and not to a sign-in page, and that vault status says it is unsealed."
         _ => ""
@@ -95,7 +103,7 @@ fn to_try(c: bloodql.connection.Connection, stage: Stage, code: str, message: st
         .Way => if c.ssh != "" && among_words(text, ["could not connect"]) { "Try ssh ${if c.ssh_jump == "" { "" } else { "-J ${std.text.replace(c.ssh_jump, " ", "")} " }}${bloodql.connection.ssh_words(c.ssh)} in a terminal. It has to work there first." } else { "" }
         .Network => if among_words(text, ["no database answers"]) { "" } else if among_words(text, ["could not translate", "could not find"]) { "Check how the host is written. A private name may need a VPN, SSH or a proxy." } else if among_words(text, ["refused"]) { "Check the port, and that the server runs and takes connections from other computers." } else if among_words(text, ["timed out", "timeout", "unreachable", "no route"]) { "A firewall may be in between. Ask whether your address is let in, or go through SSH." } else if among_words(text, ["no such file"]) { "Is the server running on this computer?" } else { "Check that this port belongs to ${c.kind.name()}." }
         .Encryption => if among_words(text, ["passphrase", "client key", "could not be read", "is not on this computer"]) { "" } else if among_words(text, ["expired"]) { "Whoever runs the server has to renew its certificate." } else if among_words(text, ["another name than"]) { "When this is the right server, type the name from its certificate on the Encryption page." } else if among_words(text, ["self-signed", "does not trust", "was refused"]) { "Choose the CA certificate of this server on the Encryption page." } else if among_words(text, ["does not support", "does not take", "not supported"]) { if c.kind == .ClickHouse || std.text.contains(text, "turn encryption off") { "" } else { "The server has no encryption. Turn it off here if you trust the network." } } else { "" }
-        .SignIn => if code == LOGIN_REFUSED { CHECK_ROLE.clone() } else if code == LOGIN_ENDED { "Connect again." } else if c.certificate != "" && among_words(text, ["hung up", "closed the connection"]) { "It may not accept your client certificate. Ask whether it is the right one." } else if among_words(text, ["pg_hba", "is not allowed to connect"]) { "The server does not let this user in from your address. Whoever runs it can change that." } else if among_words(text, ["does not exist", "unknown database"]) { "Check the name of the database and the user." } else if among_words(text, ["password", "access denied", "authentication failed"]) && !among_words(text, ["command for the password"]) { "Check the user and the password." } else { "" }
+        .SignIn => if vault_advice(code) != "" { vault_advice(code) } else if c.certificate != "" && among_words(text, ["hung up", "closed the connection"]) { "It may not accept your client certificate. Ask whether it is the right one." } else if among_words(text, ["pg_hba", "is not allowed to connect"]) { "The server does not let this user in from your address. Whoever runs it can change that." } else if among_words(text, ["does not exist", "unknown database"]) { "Check the name of the database and the user." } else if among_words(text, ["password", "access denied", "authentication failed"]) && !among_words(text, ["command for the password"]) { "Check the user and the password." } else { "" }
         .Start => "It is on the Session page."
     }
 }
@@ -295,4 +303,30 @@ test "VAULT-48 a refused login that Vault gave points at Vault, and a typed one 
         c.password_from = command.clone()
         assert to_try(c, .SignIn, "28P01", "password authentication failed for user \"ana\"") == "Check the user and the password."
     }
+}
+
+test "VAULT-67 each of a sealed, a busy and a standby Vault has a hint of its own" {
+    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "database/creds/shop" }
+    for (code, tip) in [("vault-sealed", "unseals"), ("vault-busy", "test again"), ("vault-redirect", "active server")] {
+        assert stage_of(code, "What Vault said.") == .Vault
+        assert std.text.contains(to_try(c, .Vault, code, "What Vault said."), tip)
+    }
+}
+
+test "VAULT-68 what to try after a refused login is added once, from the code" {
+    for (code, advice) in [(LOGIN_REFUSED, CHECK_ROLE), (LOGIN_ENDED, ASK_AGAIN), ("28P01", ""), ("vault-denied", "")] {
+        // In a language that nothing here reads.
+        let f = bloodql.db.Failure { message: "Die Datenbank sagt nein.", code: code.clone(), hint: "", position: 0, statement: 0 }
+        f.advise()
+        assert f.message == if advice == "" { "Die Datenbank sagt nein." } else { "Die Datenbank sagt nein. $advice" }
+        assert f.plain() == "Die Datenbank sagt nein."
+        assert to_try(bloodql.connection.Connection {}, .SignIn, code, f.message) == advice || advice == ""
+    }
+}
+
+test "VAULT-69 a path that a token may not read can also be an expired token" {
+    let c = bloodql.connection.Connection { host: "db", from_vault: true, vault_path: "database/creds/shop" }
+    assert std.text.contains(to_try(c, .Vault, "vault-denied", ""), "or the token has expired")
+    let f = bloodql.db.Failure { message: "", code: "vault-denied", hint: "", position: 0, statement: 0 }
+    assert std.text.contains(bloodql.db.told_outside(f), "if the token has expired")
 }
